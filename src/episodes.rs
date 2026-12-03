@@ -277,3 +277,23 @@ fn update_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
     actions.push(Action::EditRoot);
     Outcome::Update { episode, actions }
 }
+
+/// Whether Alertmanager's `notification_reason` matches what the fingerprint
+/// comparison decided. `None` when the reason is one this version does not
+/// know. The comparison stays the decision; a disagreement is only worth a
+/// log line, because it means the service's picture of the group has drifted
+/// from Alertmanager's (lost state, a missed notification) or a new
+/// Alertmanager changed what a reason means.
+pub fn reason_agrees(reason: &str, actions: &[Action]) -> Option<bool> {
+    let has = |wanted: fn(&Action) -> bool| actions.iter().any(wanted);
+    Some(match reason {
+        "first notification" => has(|a| matches!(a, Action::PostRoot)),
+        // One notification can carry joins and resolves but only one reason,
+        // so each of these two accepts the other alongside it.
+        "new alerts added" => has(|a| matches!(a, Action::Reply(Reply::Joined(_)))),
+        "some alerts resolved" => has(|a| matches!(a, Action::Reply(Reply::PartlyResolved(_)))),
+        "all alerts resolved" => has(|a| matches!(a, Action::Reply(Reply::Resolved))),
+        "repeat interval elapsed" => actions == [Action::EditRoot],
+        _ => return None,
+    })
+}

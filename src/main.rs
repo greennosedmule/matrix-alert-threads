@@ -8,6 +8,9 @@ use matrix_alert_threads::config::{self, Config};
 use matrix_alert_threads::matrix::Matrix;
 use matrix_alert_threads::store::Store;
 use matrix_alert_threads::webhook::{self, App};
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// Closed episodes and their send records are kept this long, which is far
 /// longer than any late duplicate of a notification can arrive.
@@ -30,8 +33,17 @@ struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
-    tracing_subscriber::fmt()
-        .with_max_level(args.log_level)
+    // The chosen level applies to this crate only. Dependencies stay at info
+    // or quieter: at debug and trace the HTTP stack logs raw request bytes,
+    // which include the Authorization header.
+    let others = args.log_level.min(tracing::Level::INFO);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer())
+        .with(
+            Targets::new()
+                .with_default(others)
+                .with_target("matrix_alert_threads", args.log_level),
+        )
         .init();
     match run(args).await {
         Ok(()) => ExitCode::SUCCESS,

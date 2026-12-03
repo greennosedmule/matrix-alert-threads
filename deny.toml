@@ -1,0 +1,29 @@
+# cargo-deny: run in CI as `cargo deny check`.
+
+[advisories]
+# Unmaintained crates deep in the tree are reported for our direct
+# dependencies only; a transitive one is its parent's to replace.
+unmaintained = "workspace"
+
+[licenses]
+# Permissive licences only: this project is Apache-2.0 and ships a static
+# binary, so everything linked in must allow that without conditions on the
+# whole.
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # Data licence of the bundled root certificates (webpki-root-certs).
+    "CDLA-Permissive-2.0",
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

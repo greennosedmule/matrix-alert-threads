@@ -36,6 +36,8 @@ confirm them before relying on them. Update this file when one is settled.
 
 - Top-level `status` is `firing` while any alert in the group fires, and
   `resolved` only when none does. Individual alerts carry their own `status`.
+- Since some version before 0.35 there is also a top-level `routeLabels`
+  object (empty in the capture below). The service ignores it.
 - `fingerprint` identifies one alert (its label set) and is stable across
   notifications. `startsAt` changes when the alert resolves and fires again.
 - `truncatedAlerts` is the number cut by the receiver's `max_alerts`.
@@ -46,15 +48,24 @@ confirm them before relying on them. Update this file when one is settled.
   `all alerts resolved`, `repeat interval elapsed` and `unknown` (`none` is
   defined but means "do not notify", so it should never arrive). The changelog
   puts its introduction at 0.32.0; CHECK that against a tag before relying on
-  it. The service passes the value through in the structured field and does
-  not decide on it: the fingerprint comparison works on every version.
+  it. Seen live on 0.35.0 on 2026-12-03: a fire, a join, a repeat, a partial
+  resolve and a resolve carried the first five values in that order (the
+  fixtures in `tests/fixtures/episode`). The service passes the value through
+  in the structured field and logs a warning when it disagrees with the
+  fingerprint comparison, which stays the decision: it works on every version.
 - Go encodes a nil map or slice as `null`. Parse the payload leniently: treat
   `null` as empty and ignore unknown fields.
+
+- `generatorURL` is whatever the rule evaluator sends and need not be a valid
+  URL: vmalert without an external URL configured sent `http:/explore?left=…`
+  with raw quotes and braces. `externalURL` may be an internal `http://`
+  address. Link only what starts with `http://` or `https://`.
 
 ### Grouping and timing
 
 - `groupKey` is `<route key>:<group labels>`, where the route key is the chain
-  of route matchers from the root. It contains no timestamp or counter, so it
+  of route matchers from the root. Under a child route it looks like
+  `{}/{alertname="X"}:{alertname="X", namespace="y"}`. It contains no timestamp or counter, so it
   is identical every time that group fires, and it changes if the route's
   matchers are edited.
 - A new alert joining a firing group does not send at once: it goes out at the

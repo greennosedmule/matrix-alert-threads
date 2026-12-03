@@ -1,7 +1,8 @@
 //! The state machine against sequences of synthetic notifications.
 
 use matrix_alert_threads::episodes::{
-    Action, DUPLICATE_WINDOW_SECS, Episode, Ignored, Notification, Outcome, Reply, step,
+    Action, DUPLICATE_WINDOW_SECS, Episode, Ignored, Notification, Outcome, Reply, reason_agrees,
+    step,
 };
 use serde_json::{Value, json};
 
@@ -307,4 +308,40 @@ fn payload_parses_leniently() {
     assert!(n.group_labels.is_empty());
     assert_eq!(n.notification_reason.as_deref(), Some("first notification"));
     assert_eq!(n.alerts.len(), 1);
+}
+
+#[test]
+fn notification_reason_is_compared_with_the_decision() {
+    let root = [Action::PostRoot];
+    let join = [
+        Action::Reply(Reply::Joined(vec!["b".into()])),
+        Action::EditRoot,
+    ];
+    let partly = [
+        Action::Reply(Reply::PartlyResolved(vec!["a".into()])),
+        Action::EditRoot,
+    ];
+    let both = [join[0].clone(), partly[0].clone(), Action::EditRoot];
+    let resolved = [Action::Reply(Reply::Resolved), Action::EditRoot];
+    let repeat = [Action::EditRoot];
+
+    assert_eq!(reason_agrees("first notification", &root), Some(true));
+    assert_eq!(reason_agrees("new alerts added", &join), Some(true));
+    assert_eq!(reason_agrees("some alerts resolved", &partly), Some(true));
+    assert_eq!(reason_agrees("new alerts added", &both), Some(true));
+    assert_eq!(reason_agrees("some alerts resolved", &both), Some(true));
+    assert_eq!(reason_agrees("all alerts resolved", &resolved), Some(true));
+    assert_eq!(
+        reason_agrees("repeat interval elapsed", &repeat),
+        Some(true)
+    );
+
+    // The service lost its state: Alertmanager says repeat, we open a thread.
+    assert_eq!(reason_agrees("repeat interval elapsed", &root), Some(false));
+    assert_eq!(reason_agrees("repeat interval elapsed", &join), Some(false));
+    assert_eq!(reason_agrees("first notification", &repeat), Some(false));
+    assert_eq!(reason_agrees("new alerts added", &partly), Some(false));
+    // A reason this version has never heard of is not a disagreement.
+    assert_eq!(reason_agrees("unknown", &repeat), None);
+    assert_eq!(reason_agrees("something new", &root), None);
 }

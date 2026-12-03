@@ -110,6 +110,9 @@ async fn receive(
     if !bearer(&headers).is_some_and(|t| token_matches(&app.webhook_token, t)) {
         return answer(StatusCode::UNAUTHORIZED, "missing or wrong bearer token");
     }
+    // Off unless asked for: the body is alert content, which can be large
+    // and is nobody's business in a normal log. It never holds a token.
+    tracing::trace!(body = %String::from_utf8_lossy(&body), "webhook body");
     let notification: Notification = match serde_json::from_slice(&body) {
         Ok(n) => n,
         Err(e) => {
@@ -145,6 +148,18 @@ pub async fn process(app: &App, n: &Notification, now: i64) -> Result<(), Proces
         }
         Outcome::Update { episode, actions } => (episode, actions),
     };
+
+    if let Some(reason) = &n.notification_reason
+        && episodes::reason_agrees(reason, &actions) == Some(false)
+    {
+        tracing::warn!(
+            episode = %episode.id,
+            group_key = %n.group_key,
+            reason,
+            ?actions,
+            "Alertmanager's notification_reason disagrees with the fingerprint comparison"
+        );
+    }
 
     // An episode keeps the room its thread was opened in.
     let current = latest.filter(|s| s.episode.id == episode.id);

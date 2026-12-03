@@ -73,6 +73,16 @@ The webhook answers 200 once the messages are in Matrix and the state is
 saved, and 5xx when Matrix could not be reached, so Alertmanager's retry
 covers a homeserver outage.
 
+If the service is down or keeps answering 5xx, Alertmanager counts each
+attempt in `alertmanager_notifications_failed_total`. An installation that
+alerts on that metric (the common `AlertmanagerFailedToSendAlerts` rule) is
+told through its other receivers. The other webhooks on the same receiver are
+not delayed.
+
+At `--log-level trace` the service logs each webhook body, which is how to
+capture a payload for a bug report. Dependencies never log above `info`, so
+tokens stay out of the log at every level.
+
 ### Clients
 
 - Element X shows threads properly only with the threads option under

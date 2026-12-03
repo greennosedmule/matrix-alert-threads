@@ -2,6 +2,9 @@
 name = "matrix-alert-threads"
 version = "0.1.0"
 edition = "2024"
+description = "Alertmanager notifications as Matrix threads, one thread per alert-group episode"
+license = "Apache-2.0"
+publish = false
 
 [dependencies]
 axum = "0.8.9"
