@@ -1,0 +1,92 @@
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use clap::Parser;
+use matrix_alert_threads::config::{self, Config};
+use matrix_alert_threads::matrix::Matrix;
+use matrix_alert_threads::store::Store;
+use matrix_alert_threads::webhook::{self, App};
+
+/// Closed episodes and their send records are kept this long, which is far
+/// longer than any late duplicate of a notification can arrive.
+const KEEP_CLOSED: Duration = Duration::from_secs(30 * 86_400);
+
+/// Posts Alertmanager notifications into a Matrix room, one thread per
+/// alert-group episode.
+#[derive(Parser)]
+#[command(version)]
+struct Args {
+    /// Path of the TOML config file. Tokens come from the environment, not
+    /// from this file.
+    #[arg(long, short, default_value = "config.toml")]
+    config: PathBuf,
+    /// Log level: error, warn, info, debug or trace.
+    #[arg(long, default_value = "info")]
+    log_level: tracing::Level,
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args = Args::parse();
+    tracing_subscriber::fmt()
+        .with_max_level(args.log_level)
+        .init();
+    match run(args).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            tracing::error!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
+    let config = Config::load(&args.config)?;
+    let webhook_token = config::secret(config::WEBHOOK_TOKEN_VAR)?;
+    let matrix_token = config::secret(config::MATRIX_TOKEN_VAR)?;
+
+    let store = Store::open(&config.database)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    let pruned = store
+        .prune(now.saturating_sub(KEEP_CLOSED).as_secs() as i64)
+        .await?;
+    if pruned > 0 {
+        tracing::info!(rows = pruned, "pruned old episodes and send records");
+    }
+
+    let matrix = Matrix::new(
+        &config.matrix.homeserver,
+        matrix_token,
+        config.matrix.user_id.clone(),
+    )?;
+    let user = matrix.prepare(&config.matrix.room).await?;
+    tracing::info!(%user, room = %config.matrix.room, "Matrix room ready");
+
+    let app = Arc::new(App::new(
+        store,
+        matrix,
+        config.matrix.room.clone(),
+        webhook_token,
+        config.messages,
+    ));
+    let listener = tokio::net::TcpListener::bind(config.listen).await?;
+    tracing::info!(listen = %config.listen, path = webhook::WEBHOOK_PATH, "listening");
+    axum::serve(listener, webhook::router(app))
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+/// Finishes requests in flight on SIGTERM or Ctrl-C, so a notification being
+/// handled during a rollout is answered rather than cut off.
+async fn shutdown() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("SIGTERM handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = tokio::signal::ctrl_c() => {}
+    }
+    tracing::info!("shutting down");
+}

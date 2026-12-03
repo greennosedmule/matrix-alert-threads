@@ -1,0 +1,279 @@
+//! The episode state machine.
+//!
+//! Pure: no I/O, no clock, no randomness. `step` takes the stored episode for
+//! a `groupKey` (if any), a notification and the current time, and returns the
+//! new episode plus the messages to send. Every behaviour decision lives here
+//! so it can be tested without a network.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
+
+pub type Labels = BTreeMap<String, String>;
+
+/// A repeat that arrives sooner than this after the last notification is a
+/// duplicate delivery (a second Alertmanager replica, or a retry after a lost
+/// response), not a `repeat_interval` re-send. Without the gap every
+/// duplicate would edit the root a second time.
+pub const DUPLICATE_WINDOW_SECS: i64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    Firing,
+    Resolved,
+}
+
+/// Alertmanager's webhook payload, version 4. Unknown fields are ignored and
+/// missing ones default, so a newer Alertmanager does not break parsing.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Notification {
+    pub group_key: String,
+    pub status: Status,
+    #[serde(default)]
+    pub receiver: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub group_labels: Labels,
+    #[serde(default, deserialize_with = "null_default")]
+    pub common_labels: Labels,
+    #[serde(default, deserialize_with = "null_default")]
+    pub common_annotations: Labels,
+    #[serde(default, rename = "externalURL")]
+    pub external_url: String,
+    #[serde(default)]
+    pub truncated_alerts: u64,
+    /// Sent by Alertmanager 0.32 and later. Carried through to consumers but
+    /// not used for decisions: the fingerprint comparison below works on
+    /// every version, and two sources of truth could disagree.
+    #[serde(default, rename = "notification_reason")]
+    pub notification_reason: Option<String>,
+    #[serde(default, deserialize_with = "null_default")]
+    pub alerts: Vec<Alert>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Alert {
+    pub status: Status,
+    pub fingerprint: String,
+    #[serde(default, deserialize_with = "null_default")]
+    pub labels: Labels,
+    #[serde(default, deserialize_with = "null_default")]
+    pub annotations: Labels,
+    #[serde(default)]
+    pub starts_at: String,
+    #[serde(default)]
+    pub ends_at: String,
+    #[serde(default, rename = "generatorURL")]
+    pub generator_url: String,
+}
+
+/// Go encodes a nil map or slice as `null`; treat that as empty.
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+/// One run of an alert group from its first firing notification to its
+/// resolve. Times are Unix seconds, taken from the service's clock when the
+/// notification arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Episode {
+    pub id: String,
+    pub group_key: String,
+    pub receiver: String,
+    pub group_labels: Labels,
+    pub opened_at: i64,
+    pub last_seen: i64,
+    pub closed_at: Option<i64>,
+    /// Fingerprints believed to be firing now.
+    pub firing: BTreeSet<String>,
+    /// Fingerprints that fired in this episode and have stopped.
+    pub resolved: BTreeSet<String>,
+}
+
+impl Episode {
+    pub fn is_open(&self) -> bool {
+        self.closed_at.is_none()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Reply {
+    /// These fingerprints started firing.
+    Joined(Vec<String>),
+    /// These fingerprints stopped while others still fire.
+    PartlyResolved(Vec<String>),
+    /// The whole group resolved.
+    Resolved,
+}
+
+/// What to send, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    PostRoot,
+    Reply(Reply),
+    EditRoot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ignored {
+    /// A resolve for a group with no open episode: there is no thread to put
+    /// it in (the state was lost, or the episode opened during an outage).
+    ResolvedWithoutEpisode,
+    /// A late copy of the notification that opened an episode which has since
+    /// closed. Opening a second thread for it would be a false alarm.
+    StaleDuplicate,
+    /// A repeat inside `DUPLICATE_WINDOW_SECS`.
+    Duplicate,
+    /// A `firing` notification that lists no firing alert.
+    NoFiringAlerts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Ignored(Ignored),
+    Update {
+        episode: Episode,
+        actions: Vec<Action>,
+    },
+}
+
+/// `latest` is the most recent episode stored for this notification's
+/// `groupKey`, open or closed.
+pub fn step(latest: Option<&Episode>, n: &Notification, now: i64) -> Outcome {
+    let open = latest.filter(|e| e.is_open());
+    match (open, n.status) {
+        (None, Status::Resolved) => Outcome::Ignored(Ignored::ResolvedWithoutEpisode),
+        (None, Status::Firing) => open_episode(latest, n, now),
+        (Some(e), Status::Resolved) => close_episode(e, n, now),
+        (Some(e), Status::Firing) => update_episode(e, n, now),
+    }
+}
+
+fn with_status(n: &Notification, status: Status) -> BTreeSet<String> {
+    n.alerts
+        .iter()
+        .filter(|a| a.status == status)
+        .map(|a| a.fingerprint.clone())
+        .collect()
+}
+
+/// The ID is derived from the payload, not generated, so that a second
+/// delivery of the opening notification names the same episode: a retry after
+/// a crash between the Matrix send and the save then reuses the root's
+/// transaction ID instead of opening a second thread. `startsAt` changes
+/// every time an alert fires again, which keeps episodes of one group apart.
+pub fn episode_id(n: &Notification) -> String {
+    let first_start = n
+        .alerts
+        .iter()
+        .filter(|a| a.status == Status::Firing)
+        .map(|a| a.starts_at.as_str())
+        .min()
+        .unwrap_or("");
+    let mut h = Sha256::new();
+    h.update(n.group_key.as_bytes());
+    h.update([0]);
+    h.update(first_start.as_bytes());
+    h.finalize()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn open_episode(latest: Option<&Episode>, n: &Notification, now: i64) -> Outcome {
+    let firing = with_status(n, Status::Firing);
+    if firing.is_empty() {
+        return Outcome::Ignored(Ignored::NoFiringAlerts);
+    }
+    let id = episode_id(n);
+    if latest.is_some_and(|e| e.id == id) {
+        return Outcome::Ignored(Ignored::StaleDuplicate);
+    }
+    Outcome::Update {
+        episode: Episode {
+            id,
+            group_key: n.group_key.clone(),
+            receiver: n.receiver.clone(),
+            group_labels: n.group_labels.clone(),
+            opened_at: now,
+            last_seen: now,
+            closed_at: None,
+            firing,
+            resolved: BTreeSet::new(),
+        },
+        actions: vec![Action::PostRoot],
+    }
+}
+
+fn close_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
+    let mut episode = e.clone();
+    let mut resolved = std::mem::take(&mut episode.firing);
+    resolved.extend(n.alerts.iter().map(|a| a.fingerprint.clone()));
+    episode.resolved.extend(resolved);
+    episode.last_seen = now;
+    episode.closed_at = Some(now);
+    Outcome::Update {
+        episode,
+        actions: vec![Action::Reply(Reply::Resolved), Action::EditRoot],
+    }
+}
+
+fn update_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
+    let now_firing = with_status(n, Status::Firing);
+    if now_firing.is_empty() {
+        return Outcome::Ignored(Ignored::NoFiringAlerts);
+    }
+    let now_resolved = with_status(n, Status::Resolved);
+
+    let joined: Vec<String> = now_firing.difference(&e.firing).cloned().collect();
+    // An alert we knew that is in neither list has stopped without being
+    // reported (`send_resolved: false`), unless Alertmanager cut the list
+    // with `max_alerts`: then its absence says nothing and it stays.
+    let ended: Vec<String> = e
+        .firing
+        .iter()
+        .filter(|fp| !now_firing.contains(*fp))
+        .filter(|fp| now_resolved.contains(*fp) || n.truncated_alerts == 0)
+        .cloned()
+        .collect();
+
+    if joined.is_empty() && ended.is_empty() {
+        if now - e.last_seen < DUPLICATE_WINDOW_SECS {
+            return Outcome::Ignored(Ignored::Duplicate);
+        }
+        let mut episode = e.clone();
+        episode.last_seen = now;
+        return Outcome::Update {
+            episode,
+            actions: vec![Action::EditRoot],
+        };
+    }
+
+    let mut episode = e.clone();
+    for fp in &ended {
+        episode.firing.remove(fp);
+        episode.resolved.insert(fp.clone());
+    }
+    for fp in &now_firing {
+        episode.resolved.remove(fp);
+        episode.firing.insert(fp.clone());
+    }
+    episode.last_seen = now;
+
+    let mut actions = Vec::new();
+    if !joined.is_empty() {
+        actions.push(Action::Reply(Reply::Joined(joined)));
+    }
+    if !ended.is_empty() {
+        actions.push(Action::Reply(Reply::PartlyResolved(ended)));
+    }
+    actions.push(Action::EditRoot);
+    Outcome::Update { episode, actions }
+}

@@ -1,0 +1,16 @@
+# Add the service as a second webhook on the receiver that already gets the
+# alerts. It then sees the same groups, with the same groupKey, and routing is
+# untouched.
+#
+# Do not add a child route for it instead: a child route that matches takes
+# the alerts away from the parent's receiver, even with `continue: true`.
+receivers:
+  - name: pager
+    webhook_configs:
+      - url: https://pager.example.com/hook        # what was already there
+      - url: http://matrix-alert-threads.example.com:8080/webhook/alertmanager
+        send_resolved: true
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/secrets/matrix-alert-threads-token

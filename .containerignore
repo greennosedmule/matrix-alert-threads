@@ -1,0 +1,7 @@
+target
+.git
+*.db
+*.db-wal
+*.db-shm
+.env
+CLAUDE.local.md

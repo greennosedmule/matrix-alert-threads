@@ -1,0 +1,31 @@
+# Example configuration for matrix-alert-threads.
+#
+# Tokens are not set here. They come from the environment:
+#   MATRIX_ALERT_THREADS_WEBHOOK_TOKEN  the bearer token Alertmanager sends
+#   MATRIX_ALERT_THREADS_MATRIX_TOKEN   the bot's access token (or an
+#                                       appservice as_token)
+# or from files named by the same variables with _FILE appended.
+
+# Address the webhook listens on. Alertmanager posts to
+# http://<this>/webhook/alertmanager
+listen = "0.0.0.0:8080"
+
+# SQLite state file. Losing it only loses the link to threads already open.
+database = "/var/lib/matrix-alert-threads/state.db"
+
+[matrix]
+homeserver = "https://matrix.example.com"
+# The room's ID, not an alias. Create the room, leave encryption off, and
+# invite the bot; the service joins on start.
+room = "!alerts:example.com"
+# Only with an appservice token: the user to act as.
+# user_id = "@alerts:example.com"
+
+# The message type of each kind of update. "m.text" notifies phones under
+# default settings and "m.notice" does not. A repeat only edits the root,
+# which is always silent.
+[messages]
+root = "m.text"
+joined = "m.text"
+partly_resolved = "m.text"
+resolved = "m.text"
