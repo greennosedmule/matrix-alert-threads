@@ -4,11 +4,11 @@ Posts Prometheus Alertmanager notifications into a Matrix room as threads: one
 thread per alert-group episode, kept up to date as alerts join, repeat and
 resolve.
 
-**Status: v0.3 in development.** Threads from the webhook, reconciling with
-Alertmanager's API, metrics and room routing are built and tested, against
-mock servers and in runs against Alertmanager 0.35 and Synapse 1.165. The
-Grafana Cloud IRM relay is built and tested against a mock IRM only: see
-[PLAN.md](PLAN.md). [docs/reference.md](docs/reference.md) holds the API
+**Status: v0.3, new and lightly used.** Threads from the webhook,
+reconciling with Alertmanager's API, metrics, room routing and the Grafana
+Cloud IRM relay are built and tested, against mock servers and in runs
+against Alertmanager 0.35, Synapse 1.165 and Grafana Cloud IRM. The design
+is in [PLAN.md](PLAN.md). [docs/reference.md](docs/reference.md) holds the API
 facts the code depends on, and says which are still unconfirmed.
 
 ## Why
@@ -71,14 +71,19 @@ the public network.
 
 ### Container
 
+Each release is published as
+`ghcr.io/greennosedmule/matrix-alert-threads:<version>`, for example `:0.3.0`.
+There is no `latest` tag: pin a version.
+
 ```
-podman build -t matrix-alert-threads -f Containerfile .
 podman run --rm -p 8080:8080 \
   -v ./config.toml:/etc/matrix-alert-threads/config.toml:ro \
   -v matrix-alert-threads-data:/data \
   -e MATRIX_ALERT_THREADS_WEBHOOK_TOKEN -e MATRIX_ALERT_THREADS_MATRIX_TOKEN \
-  matrix-alert-threads
+  ghcr.io/greennosedmule/matrix-alert-threads:0.3.0
 ```
+
+To build it yourself: `podman build -t matrix-alert-threads -f Containerfile .`
 
 Set `database = "/data/state.db"` in the config. The image holds only the
 static binary and a CA bundle and runs as user 65532, so the volume must be

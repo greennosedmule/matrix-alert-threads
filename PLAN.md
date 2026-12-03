@@ -255,13 +255,13 @@ Layout (one crate; split into a workspace only if it earns it):
    Built. Reconcile waits out a grace period before acting, and an episode
    it opens is adopted by the group's next notification, which brings the
    `groupKey` the API does not give.
-3. **v0.3**: IRM relay. Built against a mock IRM. It lists the active alert
-   groups of the configured integrations and asks by ID about one it was
-   following that has left those lists; a resolve is relayed only when a
-   person made it. An incident's alert group is found by scanning its
-   attached context for an alert group ID or link. Not yet run against a
-   live IRM with a service account token, and no real incident has been
-   read: see the CHECK items in `docs/reference.md`.
+3. **v0.3**: IRM relay. Built, and run against Grafana Cloud IRM. It lists
+   the active alert groups of the configured integrations and asks by ID
+   about one it was following that has left those lists; a resolve is
+   relayed only when a person made it. An incident's alert group is found by
+   scanning its attached context for an alert group link. A change undone
+   within one poll interval is not seen. The CHECK items left are in
+   `docs/reference.md`.
 
 Later, each needing its own design: reactions that create a silence or an IRM
 acknowledgement (this needs a receive path and write credentials), and E2EE.
