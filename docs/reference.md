@@ -149,7 +149,7 @@ user in its namespace by adding `?user_id=@bot:example.com` to every call.
   "format": "org.matrix.custom.html",
   "formatted_body": "<strong>FIRING</strong> HighLatency (shop): p99 latency above 2s",
   "m.mentions": {},
-  "dev.matrix-alert-threads.alert": {"...": "structured data"}
+  "io.github.greennosedmule.matrix-alert-threads.alert": {"...": "structured data"}
 }
 ```
 
@@ -195,7 +195,7 @@ Element X Android with threads off, 2026-12-02).
     "msgtype": "m.text",
     "body": "RESOLVED HighLatency (shop) after 14m",
     "m.mentions": {},
-    "dev.matrix-alert-threads.alert": {"...": "structured data"}
+    "io.github.greennosedmule.matrix-alert-threads.alert": {"...": "structured data"}
   },
   "m.relates_to": {"rel_type": "m.replace", "event_id": "$root"}
 }
@@ -211,14 +211,14 @@ Element X Android with threads off, 2026-12-02).
 
 ### The structured field
 
-Every message carries `dev.matrix-alert-threads.alert` (the prefix is a
-placeholder until the first release). On an edit it is inside
+Every message carries `io.github.greennosedmule.matrix-alert-threads.alert`. On an edit it is inside
 `m.new_content` only. Layout version 1:
 
 ```json
 {
   "version": 1,
   "event": "opened",
+  "origin": "webhook",
   "episode_id": "3f6c0a9d1e2b4c57",
   "group_key": "{}:{alertname=\"HighLatency\", namespace=\"shop\"}",
   "receiver": "pager",
@@ -251,6 +251,12 @@ placeholder until the first release). On an edit it is inside
 
 - `event` is `opened` on the root, `joined`, `partly_resolved` or `resolved`
   on a thread reply, and `updated` on an edit of the root.
+- `origin` is `webhook` for a message caused by a notification, and
+  `reconcile` for one the service made after finding, in Alertmanager's API,
+  a firing group it had no thread for or an open thread whose group was gone.
+  A reconcile message has no `group_key` if no notification has arrived yet,
+  an empty `alerts` list when it closes an episode, and times that are when
+  the service noticed.
 - `status`, `firing` and `resolved` describe the episode: its state, and how
   many fingerprints are firing and have stopped. `opened_at` and `closed_at`
   are when the service received the opening and the resolving notification.

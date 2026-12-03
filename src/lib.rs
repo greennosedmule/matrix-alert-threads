@@ -4,6 +4,8 @@
 pub mod config;
 pub mod episodes;
 pub mod matrix;
+pub mod metrics;
+pub mod reconcile;
 pub mod render;
 pub mod store;
 pub mod webhook;

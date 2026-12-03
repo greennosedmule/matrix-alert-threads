@@ -51,6 +51,21 @@ pub struct Notification {
     pub notification_reason: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub alerts: Vec<Alert>,
+    /// Not part of the payload: where this notification came from. Only the
+    /// renderer reads it, to say so in the message.
+    #[serde(skip)]
+    pub origin: Origin,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Origin {
+    /// Delivered by Alertmanager to the webhook.
+    #[default]
+    Webhook,
+    /// Built by reconcile from Alertmanager's API, because the notification
+    /// it stands for never arrived.
+    Reconcile,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -178,7 +193,22 @@ pub fn episode_id(n: &Notification) -> String {
         .min()
         .unwrap_or("");
     let mut h = Sha256::new();
-    h.update(n.group_key.as_bytes());
+    if n.group_key.is_empty() {
+        // A group found by reconcile has no groupKey (Alertmanager's API
+        // does not give one), so the receiver and group labels stand in.
+        // Without them every such group starting in the same second would
+        // share an ID.
+        h.update(b"reconcile\0");
+        h.update(n.receiver.as_bytes());
+        for (k, v) in &n.group_labels {
+            h.update([0]);
+            h.update(k.as_bytes());
+            h.update([0]);
+            h.update(v.as_bytes());
+        }
+    } else {
+        h.update(n.group_key.as_bytes());
+    }
     h.update([0]);
     h.update(first_start.as_bytes());
     h.finalize()[..8]
@@ -212,8 +242,17 @@ fn open_episode(latest: Option<&Episode>, n: &Notification, now: i64) -> Outcome
     }
 }
 
+/// An episode opened by reconcile has no `groupKey` until the first webhook
+/// notification for its group arrives and names it.
+fn adopt(episode: &mut Episode, n: &Notification) {
+    if episode.group_key.is_empty() {
+        episode.group_key = n.group_key.clone();
+    }
+}
+
 fn close_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
     let mut episode = e.clone();
+    adopt(&mut episode, n);
     let mut resolved = std::mem::take(&mut episode.firing);
     resolved.extend(n.alerts.iter().map(|a| a.fingerprint.clone()));
     episode.resolved.extend(resolved);
@@ -245,10 +284,13 @@ fn update_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
         .collect();
 
     if joined.is_empty() && ended.is_empty() {
-        if now - e.last_seen < DUPLICATE_WINDOW_SECS {
+        // The first notification for a reconciled episode is never a
+        // duplicate: it brings the groupKey, which must be saved.
+        if now - e.last_seen < DUPLICATE_WINDOW_SECS && !e.group_key.is_empty() {
             return Outcome::Ignored(Ignored::Duplicate);
         }
         let mut episode = e.clone();
+        adopt(&mut episode, n);
         episode.last_seen = now;
         return Outcome::Update {
             episode,
@@ -257,6 +299,7 @@ fn update_episode(e: &Episode, n: &Notification, now: i64) -> Outcome {
     }
 
     let mut episode = e.clone();
+    adopt(&mut episode, n);
     for fp in &ended {
         episode.firing.remove(fp);
         episode.resolved.insert(fp.clone());
@@ -296,4 +339,109 @@ pub fn reason_agrees(reason: &str, actions: &[Action]) -> Option<bool> {
         "repeat interval elapsed" => actions == [Action::EditRoot],
         _ => return None,
     })
+}
+
+/// Sends alert groups whose labels match to a room other than the default.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub room: String,
+    /// Label names and the exact values they must have.
+    #[serde(rename = "match")]
+    pub matchers: Labels,
+}
+
+/// The room a new episode's thread goes to: the first route whose labels all
+/// match, else the default. Group labels count, then the labels common to
+/// every alert. A label only some alerts carry cannot route, or a group
+/// would change rooms as alerts came and went.
+pub fn room_for<'a>(routes: &'a [Route], default: &'a str, n: &Notification) -> &'a str {
+    let label = |k: &String| n.group_labels.get(k).or_else(|| n.common_labels.get(k));
+    routes
+        .iter()
+        .find(|r| r.matchers.iter().all(|(k, v)| label(k) == Some(v)))
+        .map_or(default, |r| r.room.as_str())
+}
+
+/// What reconcile found by comparing open episodes with the groups
+/// Alertmanager says are firing.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Finding {
+    /// A firing group with no open episode: its notification never arrived.
+    MissingThread {
+        receiver: String,
+        group_labels: Labels,
+    },
+    /// An open episode whose group is gone: its resolve never arrived.
+    UnseenResolve { episode_id: String },
+}
+
+/// `firing` is the receiver and group labels of every group Alertmanager
+/// reports with an active alert, for the receivers in `receivers`. Episodes
+/// of other receivers are left alone: nothing was asked about them.
+pub fn reconcile(
+    open: &[Episode],
+    receivers: &[String],
+    firing: &[(String, Labels)],
+) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for (receiver, group_labels) in firing {
+        let known = open
+            .iter()
+            .any(|e| &e.receiver == receiver && &e.group_labels == group_labels);
+        if !known {
+            findings.push(Finding::MissingThread {
+                receiver: receiver.clone(),
+                group_labels: group_labels.clone(),
+            });
+        }
+    }
+    for e in open.iter().filter(|e| receivers.contains(&e.receiver)) {
+        let still_firing = firing
+            .iter()
+            .any(|(r, l)| r == &e.receiver && l == &e.group_labels);
+        if !still_firing {
+            findings.push(Finding::UnseenResolve {
+                episode_id: e.id.clone(),
+            });
+        }
+    }
+    findings
+}
+
+/// Holds a finding back until it has stood for `grace` seconds, and returns
+/// the ones to act on plus the ones still waiting (with when each was first
+/// seen). A group inside its `group_wait` has not been notified yet, and a
+/// resolve may be on its way: acting at once would open a thread the
+/// webhook is about to open, or close one it is about to close.
+pub fn confirmed(
+    findings: Vec<Finding>,
+    pending: &BTreeMap<Finding, i64>,
+    now: i64,
+    grace: i64,
+) -> (Vec<Finding>, BTreeMap<Finding, i64>) {
+    let mut act = Vec::new();
+    let mut wait = BTreeMap::new();
+    for finding in findings {
+        let first_seen = pending.get(&finding).copied().unwrap_or(now);
+        if now - first_seen >= grace {
+            act.push(finding);
+        } else {
+            wait.insert(finding, first_seen);
+        }
+    }
+    (act, wait)
+}
+
+/// Closes an episode whose group has gone without a resolve notification.
+pub fn close_unseen(e: &Episode, now: i64) -> (Episode, Vec<Action>) {
+    let mut episode = e.clone();
+    let firing = std::mem::take(&mut episode.firing);
+    episode.resolved.extend(firing);
+    episode.last_seen = now;
+    episode.closed_at = Some(now);
+    (
+        episode,
+        vec![Action::Reply(Reply::Resolved), Action::EditRoot],
+    )
 }

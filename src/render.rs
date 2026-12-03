@@ -8,11 +8,11 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::episodes::{Alert, Episode, Notification, Reply, Status};
+use crate::episodes::{Alert, Episode, Notification, Origin, Reply, Status};
 
 /// Prefix of the structured content fields (`<prefix>.alert`). Consumers
 /// match on it: do not change the value without being asked.
-pub const FIELD_PREFIX: &str = "dev.matrix-alert-threads";
+pub const FIELD_PREFIX: &str = "io.github.greennosedmule.matrix-alert-threads";
 
 /// Version of the structured field's layout.
 pub const FIELD_VERSION: u32 = 1;
@@ -227,6 +227,7 @@ fn field(ep: &Episode, n: &Notification, event: &str, changed: &[String], keep: 
     json!({
         "version": FIELD_VERSION,
         "event": event,
+        "origin": n.origin,
         "episode_id": ep.id,
         "group_key": ep.group_key,
         "receiver": ep.receiver,
@@ -421,6 +422,9 @@ fn root_text(ep: &Episode, n: &Notification, edited_at: Option<i64>) -> (String,
     };
 
     let mut footers = Vec::new();
+    if let Some(note) = reconcile_note(ep, n) {
+        footers.push(Line::text(note));
+    }
     if n.truncated_alerts > 0 {
         footers.push(Line::text(format!(
             "Alertmanager left {} out of this notification.",
@@ -438,6 +442,21 @@ fn root_text(ep: &Episode, n: &Notification, edited_at: Option<i64>) -> (String,
         items,
         footers,
     )
+}
+
+/// Says when a message stands in for a notification that never arrived, so
+/// a reader knows the times are when the service noticed, not when it
+/// happened.
+fn reconcile_note(ep: &Episode, n: &Notification) -> Option<&'static str> {
+    match (n.origin, ep.is_open()) {
+        (Origin::Webhook, _) => None,
+        (Origin::Reconcile, true) => {
+            Some("Found by reconcile: no notification arrived for this group.")
+        }
+        (Origin::Reconcile, false) => {
+            Some("No resolve notification arrived: the group is gone from Alertmanager.")
+        }
+    }
 }
 
 fn is_plain(n: &Notification, a: &Alert) -> bool {
@@ -485,7 +504,11 @@ fn reply_text(ep: &Episode, n: &Notification, reply: &Reply) -> (String, String)
                 vec![],
             )
         }
-        Reply::Resolved => assemble(vec![headline(ep, n, false)], vec![], vec![]),
+        Reply::Resolved => {
+            let mut lines = vec![headline(ep, n, false)];
+            lines.extend(reconcile_note(ep, n).map(Line::text));
+            assemble(lines, vec![], vec![])
+        }
     }
 }
 

@@ -1,0 +1,17 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: matrix-alert-threads
+  namespace: alerts
+data:
+  config.toml: |
+    listen = "0.0.0.0:8080"
+    database = "/data/state.db"
+
+    [matrix]
+    homeserver = "https://matrix.example.com"
+    room = "!alerts:example.com"
+
+    [alertmanager]
+    url = "http://alertmanager.monitoring.svc:9093"
+    receivers = ["pager"]

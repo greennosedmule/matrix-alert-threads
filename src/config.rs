@@ -11,10 +11,13 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::episodes::Route;
 use crate::render::MessageTypes;
 
 pub const WEBHOOK_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_WEBHOOK_TOKEN";
 pub const MATRIX_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_MATRIX_TOKEN";
+/// Optional: only when Alertmanager's API requires a bearer token.
+pub const ALERTMANAGER_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_ALERTMANAGER_TOKEN";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -61,6 +64,36 @@ pub struct Config {
     pub matrix: MatrixConfig,
     #[serde(default)]
     pub messages: MessageTypes,
+    /// Rooms for alert groups with particular labels; first match wins.
+    #[serde(default)]
+    pub routes: Vec<Route>,
+    /// Enables reconcile. Without it the service is webhook-only.
+    pub alertmanager: Option<AlertmanagerConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AlertmanagerConfig {
+    /// Base URL of Alertmanager's API.
+    pub url: String,
+    /// The receivers this service is a webhook of, named as Alertmanager's
+    /// API reports them.
+    pub receivers: Vec<String>,
+    #[serde(default = "default_interval")]
+    pub interval_secs: u64,
+    /// How long a difference must stand before reconcile acts on it. Keep it
+    /// longer than the route's `group_wait`, or a group that has just
+    /// started firing is taken for one whose notification was lost.
+    #[serde(default = "default_grace")]
+    pub grace_secs: u64,
+}
+
+fn default_interval() -> u64 {
+    300
+}
+
+fn default_grace() -> u64 {
+    120
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,7 +146,55 @@ impl Config {
                 "matrix.user_id must be a user ID starting with '@'".into(),
             ));
         }
+        for route in &config.routes {
+            if !route.room.starts_with('!') {
+                return Err(ConfigError::Invalid(
+                    "routes: room must be a room ID starting with '!'".into(),
+                ));
+            }
+            // An empty match would take every group, silently replacing
+            // matrix.room.
+            if route.matchers.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "routes: match needs at least one label".into(),
+                ));
+            }
+        }
+        if let Some(am) = &config.alertmanager {
+            if !(am.url.starts_with("https://") || am.url.starts_with("http://")) {
+                return Err(ConfigError::Invalid(
+                    "alertmanager.url must be an http(s) URL".into(),
+                ));
+            }
+            if am.receivers.is_empty() || am.interval_secs == 0 {
+                return Err(ConfigError::Invalid(
+                    "alertmanager needs at least one receiver and a positive interval_secs".into(),
+                ));
+            }
+        }
         Ok(config)
+    }
+
+    /// Every room the service may post to, without repeats.
+    pub fn rooms(&self) -> Vec<&str> {
+        let mut rooms = vec![self.matrix.room.as_str()];
+        for route in &self.routes {
+            if !rooms.contains(&route.room.as_str()) {
+                rooms.push(&route.room);
+            }
+        }
+        rooms
+    }
+}
+
+/// Like `secret`, for one that may be left unset.
+pub fn optional_secret(name: &str) -> Result<Option<Secret>, ConfigError> {
+    let unset =
+        std::env::var_os(name).is_none() && std::env::var_os(format!("{name}_FILE")).is_none();
+    if unset {
+        Ok(None)
+    } else {
+        secret(name).map(Some)
     }
 }
 
@@ -176,6 +257,41 @@ mod tests {
     fn unknown_keys_and_tokens_in_the_file_are_refused() {
         assert!(Config::parse(&format!("{MINIMAL}\naccess_token = \"x\"\n")).is_err());
         assert!(Config::parse(&format!("webhook_token = \"x\"\n{MINIMAL}")).is_err());
+    }
+
+    #[test]
+    fn routes_and_reconcile_are_optional_and_checked() {
+        let c = Config::parse(MINIMAL).unwrap();
+        assert!(c.routes.is_empty() && c.alertmanager.is_none());
+        assert_eq!(c.rooms(), ["!alerts:example.com"]);
+
+        let full = format!(
+            "{MINIMAL}
+            [[routes]]
+            room = \"!db:example.com\"
+            match = {{ team = \"database\" }}
+            [[routes]]
+            room = \"!alerts:example.com\"
+            match = {{ severity = \"info\" }}
+            [alertmanager]
+            url = \"http://alertmanager.example.com:9093\"
+            receivers = [\"pager\"]
+            "
+        );
+        let c = Config::parse(&full).unwrap();
+        assert_eq!(c.rooms(), ["!alerts:example.com", "!db:example.com"]);
+        let am = c.alertmanager.unwrap();
+        assert_eq!((am.interval_secs, am.grace_secs), (300, 120));
+
+        let empty_match =
+            format!("{MINIMAL}\n[[routes]]\nroom = \"!db:example.com\"\nmatch = {{}}\n");
+        assert!(Config::parse(&empty_match).is_err());
+        let alias =
+            format!("{MINIMAL}\n[[routes]]\nroom = \"#db:example.com\"\nmatch = {{ a = \"b\" }}\n");
+        assert!(Config::parse(&alias).is_err());
+        let no_receivers =
+            format!("{MINIMAL}\n[alertmanager]\nurl = \"http://a.example.com\"\nreceivers = []\n");
+        assert!(Config::parse(&no_receivers).is_err());
     }
 
     #[test]

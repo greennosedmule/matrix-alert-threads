@@ -29,3 +29,32 @@ root = "m.text"
 joined = "m.text"
 partly_resolved = "m.text"
 resolved = "m.text"
+
+# Optional: other rooms for alert groups with particular labels. The first
+# route whose labels all match wins; everything else goes to matrix.room.
+# Group labels and labels common to every alert in the group count. The bot
+# must be invited to each room.
+#
+# [[routes]]
+# room = "!database:example.com"
+# match = { team = "database" }
+#
+# [[routes]]
+# room = "!critical:example.com"
+# match = { namespace = "shop", severity = "critical" }
+
+# Optional: reconcile with Alertmanager's API, read-only. On start and every
+# interval_secs the service reads the firing groups of these receivers, opens
+# a thread for a group that has none and closes a thread whose group is gone.
+# That repairs what a lost notification leaves behind. Name the receivers as
+# Alertmanager's API reports them (the VictoriaMetrics operator renames a
+# receiver from a VMAlertmanagerConfig to <namespace>-<name>-<receiver>).
+# If the API needs a bearer token, set MATRIX_ALERT_THREADS_ALERTMANAGER_TOKEN.
+#
+# [alertmanager]
+# url = "http://alertmanager.example.com:9093"
+# receivers = ["pager"]
+# interval_secs = 300
+# # How long a difference must stand before it is acted on. Keep it longer
+# # than the route's group_wait.
+# grace_secs = 120

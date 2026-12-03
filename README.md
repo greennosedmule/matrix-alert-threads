@@ -4,12 +4,12 @@ Posts Prometheus Alertmanager notifications into a Matrix room as threads: one
 thread per alert-group episode, kept up to date as alerts join, repeat and
 resolve.
 
-**Status: v0.1 in development.** The webhook-to-threads path is built and
-tested, against a mock homeserver and in a run against Alertmanager 0.35 and
-Synapse 1.165. Reconciling with Alertmanager's API, metrics,
-room routing and the Grafana Cloud IRM relay are planned: see
-[PLAN.md](PLAN.md). [docs/reference.md](docs/reference.md) holds the API facts
-the code depends on.
+**Status: v0.2 in development.** Threads from the webhook, reconciling with
+Alertmanager's API, metrics and room routing are built and tested, against
+mock servers and in a run against Alertmanager 0.35 and Synapse 1.165. The
+Grafana Cloud IRM relay is planned: see [PLAN.md](PLAN.md).
+[docs/reference.md](docs/reference.md) holds the API facts the code depends
+on.
 
 ## Why
 
@@ -31,11 +31,15 @@ data from the event.
   new thread.
 - Duplicate deliveries (retries, or more than one Alertmanager replica) send
   nothing twice.
+- Optionally it reconciles with Alertmanager's API, so a notification lost
+  while the service or the homeserver was down still gets its thread, and a
+  thread whose resolve was lost still gets closed.
+- Alert groups can be routed to different rooms by label.
 - Every message carries the alert as structured data in a custom content
   field, described in [docs/reference.md](docs/reference.md).
 
 It only sends. It never reads the room, creates no rooms, and writes nothing
-to Alertmanager.
+to Alertmanager: reconcile only reads.
 
 ## Running it
 
@@ -58,7 +62,64 @@ Build with `cargo build --release`; the binary is
 5. Point Alertmanager at `http://<host>:8080/webhook/alertmanager`, as in
    [examples/alertmanager.yml](examples/alertmanager.yml).
 
-`GET /healthz` answers `ok` while the process is up.
+`GET /healthz` answers `ok` while the process is up, and `GET /metrics`
+serves Prometheus metrics. Neither needs the token, so keep the port off
+the public network.
+
+### Container
+
+```
+podman build -t matrix-alert-threads -f Containerfile .
+podman run --rm -p 8080:8080 \
+  -v ./config.toml:/etc/matrix-alert-threads/config.toml:ro \
+  -v matrix-alert-threads-data:/data \
+  -e MATRIX_ALERT_THREADS_WEBHOOK_TOKEN -e MATRIX_ALERT_THREADS_MATRIX_TOKEN \
+  matrix-alert-threads
+```
+
+Set `database = "/data/state.db"` in the config. The image holds only the
+static binary and a CA bundle and runs as user 65532, so the volume must be
+writable by that user. [examples/kubernetes](examples/kubernetes) has
+manifests with a NetworkPolicy.
+
+### Reconcile
+
+Alertmanager never replays a notification it could not deliver. With an
+`[alertmanager]` section in the config, the service reads the firing groups
+of its receivers on start and every few minutes, and:
+
+- opens a thread, marked "found by reconcile", for a firing group that has
+  none;
+- closes a thread whose group is gone, saying no resolve notification
+  arrived.
+
+A difference must stand for `grace_secs` (two minutes by default) before it
+is acted on, so a group still inside its `group_wait` is left to the webhook.
+A thread opened this way is picked up by the group's next notification. If
+Alertmanager's API cannot be read, nothing is changed. Alerts that fired and
+resolved entirely during an outage are not recovered: the API no longer
+lists them.
+
+### Rooms
+
+Everything goes to `matrix.room` unless a `[[routes]]` entry matches the
+group's labels; see [examples/config.toml](examples/config.toml). An episode
+stays in the room its thread was opened in. Every room is checked on start.
+
+### Metrics
+
+| Metric | Meaning |
+| --- | --- |
+| `matrix_alert_threads_notifications_total{outcome}` | Webhook requests: `handled`, `ignored` (duplicates and the like), `rejected` (bad token or body), `failed` (answered 5xx) |
+| `matrix_alert_threads_matrix_sends_total` | Messages sent |
+| `matrix_alert_threads_matrix_send_failures_total` | Sends that failed |
+| `matrix_alert_threads_open_episodes` | Threads currently open |
+| `matrix_alert_threads_reconcile_findings_total{kind}` | Repairs made: `missing_thread`, `unseen_resolve` |
+| `matrix_alert_threads_reconcile_errors_total` | Reconcile passes that failed |
+| `matrix_alert_threads_last_webhook_timestamp_seconds` | When Alertmanager last reached the webhook |
+
+[examples/alert-rules.yml](examples/alert-rules.yml) has rules for the
+service being down, sends failing and the webhook going quiet.
 
 ### Alertmanager
 

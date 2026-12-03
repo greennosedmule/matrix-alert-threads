@@ -116,10 +116,9 @@ service is webhook-only.
   instead of parsing text.
 - The field names share one prefix, defined in a single constant: `<prefix>.alert`
   on alert messages and `<prefix>.incident` on incident messages. Matrix
-  convention is reverse-DNS of a domain the publisher controls. Until the first
-  release the constant holds the placeholder `dev.matrix-alert-threads`; the
-  publisher's real prefix replaces it before v0.1 is tagged, and after that it
-  never changes, because consumers match on it.
+  convention is reverse-DNS of a domain the publisher controls. The constant
+  is `io.github.greennosedmule.matrix-alert-threads`, after the project's home
+  on GitHub. It never changes, because consumers match on it.
 - A Matrix event is limited to 65,536 bytes. Cap the alerts carried in the
   field and in the text, and say when the list was cut.
 - Alert text is untrusted. Escape it for `formatted_body`, never emit remote
@@ -253,6 +252,9 @@ Layout (one crate; split into a workspace only if it earns it):
    mock server; `webhook.rs` tying them together; then a run against a real
    Alertmanager and a test room.
 2. **v0.2**: reconcile, metrics and health, label-to-room routing, examples.
+   Built. Reconcile waits out a grace period before acting, and an episode
+   it opens is adopted by the group's next notification, which brings the
+   `groupKey` the API does not give.
 3. **v0.3**: IRM relay.
 
 Later, each needing its own design: reactions that create a silence or an IRM

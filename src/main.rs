@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use matrix_alert_threads::config::{self, Config};
 use matrix_alert_threads::matrix::Matrix;
+use matrix_alert_threads::reconcile::{self, Alertmanager};
 use matrix_alert_threads::store::Store;
 use matrix_alert_threads::webhook::{self, App};
 use tracing_subscriber::filter::Targets;
@@ -73,16 +74,32 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         matrix_token,
         config.matrix.user_id.clone(),
     )?;
-    let user = matrix.prepare(&config.matrix.room).await?;
-    tracing::info!(%user, room = %config.matrix.room, "Matrix room ready");
+    // Every room is checked before the first alert, so a room the bot was
+    // never invited to, or an encrypted one, stops the start instead of
+    // losing an alert later.
+    for room in config.rooms() {
+        let user = matrix.prepare(room).await?;
+        tracing::info!(%user, %room, "Matrix room ready");
+    }
 
-    let app = Arc::new(App::new(
-        store,
-        matrix,
-        config.matrix.room.clone(),
-        webhook_token,
-        config.messages,
-    ));
+    let app = Arc::new(
+        App::new(
+            store,
+            matrix,
+            config.matrix.room.clone(),
+            webhook_token,
+            config.messages,
+        )
+        .with_routes(config.routes.clone()),
+    );
+    webhook::refresh_open_gauge(&app).await;
+
+    if let Some(am_config) = config.alertmanager.clone() {
+        let token = config::optional_secret(config::ALERTMANAGER_TOKEN_VAR)?;
+        let am = Alertmanager::new(&am_config.url, token)?;
+        tracing::info!(url = %am_config.url, receivers = ?am_config.receivers, "reconcile enabled");
+        tokio::spawn(reconcile::run(app.clone(), am, am_config));
+    }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, path = webhook::WEBHOOK_PATH, "listening");
     axum::serve(listener, webhook::router(app))

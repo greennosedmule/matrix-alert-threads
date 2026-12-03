@@ -1,19 +1,24 @@
 //! The webhook end to end, against a mock homeserver.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use matrix_alert_threads::config::Secret;
+use matrix_alert_threads::episodes::Route;
 use matrix_alert_threads::matrix::{Matrix, MatrixError};
+use matrix_alert_threads::reconcile::{self, Alertmanager, ReconcileError};
 use matrix_alert_threads::render::{FIELD_PREFIX, MessageTypes};
 use matrix_alert_threads::store::Store;
 use matrix_alert_threads::webhook::{self, App, WEBHOOK_PATH};
 use serde_json::{Value, json};
-use wiremock::matchers::{body_string_contains, header, method, path, path_regex};
+use wiremock::matchers::{body_string_contains, header, method, path, path_regex, query_param};
 use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
 
 const ROOM: &str = "!alerts:example.com";
 const ROOM_PATH: &str = "/_matrix/client/v3/rooms/%21alerts%3Aexample.com";
+const ANY_ROOM_SEND_PATH: &str =
+    r"^/_matrix/client/v3/rooms/[^/]+/send/m\.room\.message/mat-[0-9a-f]{32}$";
 const SEND_PATH: &str =
     r"^/_matrix/client/v3/rooms/%21alerts%3Aexample\.com/send/m\.room\.message/mat-[0-9a-f]{32}$";
 
@@ -29,35 +34,47 @@ impl Respond for EventIds {
 
 struct Harness {
     homeserver: MockServer,
+    app: Arc<App>,
     url: String,
     http: reqwest::Client,
 }
 
 impl Harness {
     async fn start() -> Self {
+        Self::start_with(Vec::new()).await
+    }
+
+    async fn start_with(routes: Vec<Route>) -> Self {
         let homeserver = MockServer::start().await;
         Mock::given(method("PUT"))
-            .and(path_regex(SEND_PATH))
+            .and(path_regex(ANY_ROOM_SEND_PATH))
             .and(header("authorization", "Bearer matrix-token"))
             .respond_with(EventIds(AtomicUsize::new(0)))
             .mount(&homeserver)
             .await;
 
         let matrix = Matrix::new(&homeserver.uri(), Secret::new("matrix-token"), None).unwrap();
-        let app = Arc::new(App::new(
-            Store::open_in_memory().unwrap(),
-            matrix,
-            ROOM.into(),
-            Secret::new("hook-token"),
-            MessageTypes::default(),
-        ));
+        let app = Arc::new(
+            App::new(
+                Store::open_in_memory().unwrap(),
+                matrix,
+                ROOM.into(),
+                Secret::new("hook-token"),
+                MessageTypes::default(),
+            )
+            .with_routes(routes),
+        );
+        let served = app.clone();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}{WEBHOOK_PATH}", listener.local_addr().unwrap());
         tokio::spawn(async move {
-            axum::serve(listener, webhook::router(app)).await.unwrap();
+            axum::serve(listener, webhook::router(served))
+                .await
+                .unwrap();
         });
         Self {
             homeserver,
+            app,
             url,
             http: reqwest::Client::new(),
         }
@@ -427,4 +444,260 @@ async fn an_appservice_token_names_its_user_on_every_call() {
         requests[0].url.query(),
         Some("user_id=%40alerts%3Aexample.com")
     );
+}
+
+// --- routing -----------------------------------------------------------
+
+#[tokio::test]
+async fn a_route_sends_the_whole_episode_to_its_room() {
+    let h = Harness::start_with(vec![Route {
+        room: "!db:example.com".into(),
+        matchers: [("team".to_string(), "database".to_string())].into(),
+    }])
+    .await;
+
+    let mut routed = notification("firing", vec![alert("1", "firing")]);
+    routed["commonLabels"]["team"] = "database".into();
+    assert_eq!(h.post(&routed).await, 200);
+    // The label goes away, but the thread stays where it was opened.
+    let join = notification("firing", vec![alert("1", "firing"), alert("2", "firing")]);
+    assert_eq!(h.post(&join).await, 200);
+
+    let mut other = notification("firing", vec![alert("9", "firing")]);
+    other["groupKey"] = "{}:{alertname=\"Other\"}".into();
+    assert_eq!(h.post(&other).await, 200);
+
+    let rooms: Vec<String> = h
+        .homeserver
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().split('/').nth(5).unwrap().to_string())
+        .collect();
+    assert_eq!(
+        rooms,
+        [
+            "%21db%3Aexample.com",
+            "%21db%3Aexample.com",
+            "%21db%3Aexample.com",
+            "%21alerts%3Aexample.com"
+        ]
+    );
+}
+
+// --- metrics -----------------------------------------------------------
+
+#[tokio::test]
+async fn metrics_count_what_happened() {
+    let h = Harness::start().await;
+    let open = notification("firing", vec![alert("1", "firing")]);
+    assert_eq!(h.post(&open).await, 200);
+    assert_eq!(h.post(&open).await, 200); // duplicate
+    let unauthenticated = h.http.post(&h.url).json(&open).send().await.unwrap();
+    assert_eq!(unauthenticated.status(), 401);
+
+    let url = h.url.replace(WEBHOOK_PATH, "/metrics");
+    let text = h.http.get(url).send().await.unwrap().text().await.unwrap();
+    for line in [
+        "matrix_alert_threads_notifications_total{outcome=\"handled\"} 1",
+        "matrix_alert_threads_notifications_total{outcome=\"ignored\"} 1",
+        "matrix_alert_threads_notifications_total{outcome=\"rejected\"} 1",
+        "matrix_alert_threads_notifications_total{outcome=\"failed\"} 0",
+        "matrix_alert_threads_matrix_sends_total 1",
+        "matrix_alert_threads_matrix_send_failures_total 0",
+        "matrix_alert_threads_open_episodes 1",
+        "matrix_alert_threads_reconcile_findings_total{kind=\"missing_thread\"} 0",
+        "matrix_alert_threads_reconcile_errors_total 0",
+    ] {
+        assert!(text.contains(line), "missing {line:?} in:\n{text}");
+    }
+    let last: i64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("matrix_alert_threads_last_webhook_timestamp_seconds "))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(last > 1_700_000_000);
+    // Nothing secret is exposed.
+    assert!(!text.contains("token"));
+}
+
+// --- reconcile ---------------------------------------------------------
+
+fn api_alert(fp: &str, state: &str) -> Value {
+    json!({
+        "fingerprint": fp,
+        "labels": {"alertname": "HighLatency", "namespace": "shop", "pod": format!("web-{fp}")},
+        "annotations": {"summary": "p99 latency above 2s"},
+        "startsAt": "2026-01-01T10:00:00Z",
+        "endsAt": "2026-01-01T10:20:00Z",
+        "updatedAt": "2026-01-01T10:10:00Z",
+        "generatorURL": "https://prometheus.example.com/graph",
+        "receivers": [{"name": "pager"}],
+        "status": {"state": state, "silencedBy": [], "inhibitedBy": []},
+    })
+}
+
+fn api_group(alerts: Vec<Value>) -> Value {
+    json!({
+        "labels": {"alertname": "HighLatency", "namespace": "shop"},
+        "receiver": {"name": "pager"},
+        "alerts": alerts,
+    })
+}
+
+async fn alertmanager(groups: Value) -> (MockServer, Alertmanager) {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/v2/alerts/groups"))
+        .and(query_param("receiver", "^(?:pager)$"))
+        .and(query_param("active", "true"))
+        .and(query_param("silenced", "false"))
+        .and(query_param("inhibited", "false"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(groups))
+        .mount(&server)
+        .await;
+    let am = Alertmanager::new(&server.uri(), None).unwrap();
+    (server, am)
+}
+
+const NOW: i64 = 1_767_261_600;
+
+fn pager() -> Vec<String> {
+    vec!["pager".to_string()]
+}
+
+#[tokio::test]
+async fn reconcile_opens_a_thread_for_a_group_whose_notification_was_lost() {
+    let h = Harness::start().await;
+    let (_server, am) = alertmanager(json!([api_group(vec![api_alert("1", "active")])])).await;
+    let mut pending = BTreeMap::new();
+
+    // First sight: inside the grace period, nothing is sent.
+    let acted = reconcile::pass(&h.app, &am, &pager(), &mut pending, 120, NOW)
+        .await
+        .unwrap();
+    assert_eq!(acted, 0);
+    assert_eq!(pending.len(), 1);
+    assert!(h.sends().await.is_empty());
+
+    // Still there after the grace period: the thread is opened.
+    let acted = reconcile::pass(&h.app, &am, &pager(), &mut pending, 120, NOW + 120)
+        .await
+        .unwrap();
+    assert_eq!(acted, 1);
+    assert!(pending.is_empty());
+    let sends = h.sends().await;
+    assert_eq!(sends.len(), 1);
+    let root = &sends[0].1;
+    let body = root["body"].as_str().unwrap();
+    assert!(body.starts_with("🔴 FIRING HighLatency (shop): p99 latency above 2s"));
+    assert!(body.contains("Found by reconcile: no notification arrived for this group."));
+    let field = &root[format!("{FIELD_PREFIX}.alert")];
+    assert_eq!(field["origin"], "reconcile");
+    assert_eq!(field["group_key"], "");
+    assert_eq!(field["alerts"][0]["fingerprint"], "1");
+
+    // Another pass finds nothing left to do.
+    let acted = reconcile::pass(&h.app, &am, &pager(), &mut pending, 0, NOW + 400)
+        .await
+        .unwrap();
+    assert_eq!(acted, 0);
+
+    // The webhook's next notification for the group lands in that thread
+    // instead of opening a second one.
+    let join = notification("firing", vec![alert("1", "firing"), alert("2", "firing")]);
+    assert_eq!(h.post(&join).await, 200);
+    let sends = h.sends().await;
+    let kinds: Vec<&str> = sends.iter().map(|(_, c)| rel(c)).collect();
+    assert_eq!(kinds, ["", "m.thread", "m.replace"]);
+    assert_eq!(sends[1].1["m.relates_to"]["event_id"], "$ev1");
+    let field = &sends[2].1["m.new_content"][format!("{FIELD_PREFIX}.alert")];
+    assert_eq!(field["origin"], "webhook");
+    assert_eq!(field["group_key"], join["groupKey"]);
+}
+
+#[tokio::test]
+async fn reconcile_closes_a_thread_whose_resolve_was_lost() {
+    let h = Harness::start().await;
+    assert_eq!(
+        h.post(&notification("firing", vec![alert("1", "firing")]))
+            .await,
+        200
+    );
+    // Alertmanager no longer lists the group.
+    let (_server, am) = alertmanager(json!([])).await;
+    let mut pending = BTreeMap::new();
+    let acted = reconcile::pass(&h.app, &am, &pager(), &mut pending, 0, NOW)
+        .await
+        .unwrap();
+    assert_eq!(acted, 1);
+
+    let sends = h.sends().await;
+    let kinds: Vec<&str> = sends.iter().map(|(_, c)| rel(c)).collect();
+    assert_eq!(kinds, ["", "m.thread", "m.replace"]);
+    let reply = sends[1].1["body"].as_str().unwrap();
+    assert!(
+        reply.starts_with("🟢 RESOLVED HighLatency (shop) after"),
+        "{reply}"
+    );
+    assert!(
+        reply.ends_with("No resolve notification arrived: the group is gone from Alertmanager.")
+    );
+    let field = &sends[2].1["m.new_content"][format!("{FIELD_PREFIX}.alert")];
+    assert_eq!(field["status"], "resolved");
+    assert_eq!(field["origin"], "reconcile");
+
+    assert!(h.app.store.open_episodes().await.unwrap().is_empty());
+    // A late resolve notification now has nothing to close.
+    assert_eq!(
+        h.post(&notification("resolved", vec![alert("1", "resolved")]))
+            .await,
+        200
+    );
+    assert_eq!(h.sends().await.len(), 3);
+}
+
+#[tokio::test]
+async fn reconcile_leaves_matching_groups_and_suppressed_alerts_alone() {
+    let h = Harness::start().await;
+    assert_eq!(
+        h.post(&notification("firing", vec![alert("1", "firing")]))
+            .await,
+        200
+    );
+    let mut silenced = api_group(vec![api_alert("7", "suppressed")]);
+    silenced["labels"]["alertname"] = "Quiet".into();
+    let (_server, am) = alertmanager(json!(
+        [api_group(vec![api_alert("1", "active")]), silenced,]
+    ))
+    .await;
+    let mut pending = BTreeMap::new();
+    let acted = reconcile::pass(&h.app, &am, &pager(), &mut pending, 0, NOW)
+        .await
+        .unwrap();
+    assert_eq!(acted, 0);
+    assert_eq!(h.sends().await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_failed_read_of_alertmanager_closes_nothing() {
+    let h = Harness::start().await;
+    assert_eq!(
+        h.post(&notification("firing", vec![alert("1", "firing")]))
+            .await,
+        200
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    let am = Alertmanager::new(&server.uri(), None).unwrap();
+    let mut pending = BTreeMap::new();
+    let result = reconcile::pass(&h.app, &am, &pager(), &mut pending, 0, NOW).await;
+    assert!(matches!(result, Err(ReconcileError::Status(503))));
+    assert_eq!(h.app.store.open_episodes().await.unwrap().len(), 1);
+    assert_eq!(h.sends().await.len(), 1);
 }

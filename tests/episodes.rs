@@ -1,8 +1,8 @@
 //! The state machine against sequences of synthetic notifications.
 
 use matrix_alert_threads::episodes::{
-    Action, DUPLICATE_WINDOW_SECS, Episode, Ignored, Notification, Outcome, Reply, reason_agrees,
-    step,
+    Action, DUPLICATE_WINDOW_SECS, Episode, Finding, Ignored, Labels, Notification, Outcome, Reply,
+    Route, close_unseen, confirmed, reason_agrees, reconcile, room_for, step,
 };
 use serde_json::{Value, json};
 
@@ -344,4 +344,179 @@ fn notification_reason_is_compared_with_the_decision() {
     // A reason this version has never heard of is not a disagreement.
     assert_eq!(reason_agrees("unknown", &repeat), None);
     assert_eq!(reason_agrees("something new", &root), None);
+}
+
+// --- reconcile ---------------------------------------------------------
+
+fn labels(pairs: &[(&str, &str)]) -> Labels {
+    pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+fn shop() -> Labels {
+    labels(&[("alertname", "HighLatency"), ("namespace", "shop")])
+}
+
+/// What reconcile builds from Alertmanager's API: no groupKey.
+fn found_by_reconcile(alerts: Vec<Value>) -> Notification {
+    let mut n = notification("firing", alerts);
+    n.group_key = String::new();
+    n
+}
+
+#[test]
+fn firing_group_without_an_episode_is_a_missing_thread() {
+    let pager = vec!["pager".to_string()];
+    let firing = vec![("pager".to_string(), shop())];
+    assert_eq!(
+        reconcile(&[], &pager, &firing),
+        vec![Finding::MissingThread {
+            receiver: "pager".into(),
+            group_labels: shop()
+        }]
+    );
+    // Known: nothing to do.
+    assert_eq!(reconcile(&[opened()], &pager, &firing), vec![]);
+}
+
+#[test]
+fn open_episode_whose_group_is_gone_is_an_unseen_resolve() {
+    let ep = opened();
+    let pager = vec!["pager".to_string()];
+    assert_eq!(
+        reconcile(std::slice::from_ref(&ep), &pager, &[]),
+        vec![Finding::UnseenResolve {
+            episode_id: ep.id.clone()
+        }]
+    );
+    // The same labels under another receiver are another group.
+    let other = vec![("email".to_string(), shop())];
+    assert_eq!(
+        reconcile(std::slice::from_ref(&ep), &pager, &other).len(),
+        2
+    );
+    // An episode of a receiver reconcile was not asked about is left alone.
+    let email = vec!["email".to_string()];
+    assert_eq!(reconcile(std::slice::from_ref(&ep), &email, &[]), vec![]);
+}
+
+#[test]
+fn findings_wait_out_the_grace_period() {
+    let f = Finding::UnseenResolve {
+        episode_id: "e".into(),
+    };
+    let (act, pending) = confirmed(vec![f.clone()], &Default::default(), T0, 120);
+    assert!(act.is_empty());
+    assert_eq!(pending[&f], T0);
+
+    let (act, pending) = confirmed(vec![f.clone()], &pending, T0 + 60, 120);
+    assert!(act.is_empty());
+    assert_eq!(pending[&f], T0, "first seen is kept");
+
+    let (act, after) = confirmed(vec![f.clone()], &pending, T0 + 120, 120);
+    assert_eq!(act, vec![f.clone()]);
+    assert!(after.is_empty());
+
+    // A finding that went away (the webhook arrived after all) is forgotten,
+    // and starts again from nothing if it comes back.
+    let (_, pending) = confirmed(vec![], &pending, T0 + 60, 120);
+    assert!(pending.is_empty());
+    let (act, _) = confirmed(vec![f], &pending, T0 + 500, 120);
+    assert!(act.is_empty());
+}
+
+#[test]
+fn reconciled_episode_is_adopted_by_the_next_notification() {
+    let n = found_by_reconcile(vec![firing("a")]);
+    let (ep, actions) = update(step(None, &n, T0));
+    assert_eq!(actions, vec![Action::PostRoot]);
+    assert_eq!(ep.group_key, "");
+
+    // The webhook's copy arrives seconds later with the same alerts. It is
+    // not a duplicate: it carries the groupKey.
+    let real = notification("firing", vec![firing("a")]);
+    let (adopted, actions) = update(step(Some(&ep), &real, T0 + 5));
+    assert_eq!(actions, vec![Action::EditRoot]);
+    assert_eq!(adopted.id, ep.id, "same episode, same thread");
+    assert_eq!(adopted.group_key, real.group_key);
+
+    // From then on it behaves like any other.
+    assert_eq!(
+        step(Some(&adopted), &real, T0 + 10),
+        Outcome::Ignored(Ignored::Duplicate)
+    );
+    let n = notification("resolved", vec![resolved("a")]);
+    let (closed, _) = update(step(Some(&adopted), &n, T0 + 600));
+    assert!(!closed.is_open());
+}
+
+#[test]
+fn reconciled_episode_can_be_closed_by_a_resolve_notification() {
+    let n = found_by_reconcile(vec![firing("a")]);
+    let (ep, _) = update(step(None, &n, T0));
+    let real = notification("resolved", vec![resolved("a")]);
+    let (closed, actions) = update(step(Some(&ep), &real, T0 + 600));
+    assert_eq!(
+        actions,
+        vec![Action::Reply(Reply::Resolved), Action::EditRoot]
+    );
+    assert_eq!(closed.group_key, real.group_key);
+}
+
+#[test]
+fn reconciled_groups_get_distinct_episode_ids() {
+    let a = found_by_reconcile(vec![firing("a")]);
+    let mut b = found_by_reconcile(vec![firing("a")]);
+    b.group_labels.insert("namespace".into(), "billing".into());
+    let (ea, _) = update(step(None, &a, T0));
+    let (eb, _) = update(step(None, &b, T0));
+    assert_ne!(ea.id, eb.id);
+}
+
+#[test]
+fn unseen_resolve_closes_the_episode() {
+    let ep = opened();
+    let (closed, actions) = close_unseen(&ep, T0 + 900);
+    assert_eq!(
+        actions,
+        vec![Action::Reply(Reply::Resolved), Action::EditRoot]
+    );
+    assert_eq!(closed.closed_at, Some(T0 + 900));
+    assert!(closed.firing.is_empty());
+    assert_eq!(closed.resolved, set(&["a"]));
+}
+
+// --- routing -----------------------------------------------------------
+
+#[test]
+fn routes_pick_the_room_by_group_and_common_labels() {
+    let routes = vec![
+        Route {
+            room: "!db:example.com".into(),
+            matchers: labels(&[("team", "database")]),
+        },
+        Route {
+            room: "!shop:example.com".into(),
+            matchers: labels(&[("namespace", "shop"), ("severity", "critical")]),
+        },
+    ];
+    let default = "!alerts:example.com";
+
+    let mut n = notification("firing", vec![firing("a")]);
+    assert_eq!(room_for(&routes, default, &n), default);
+
+    n.common_labels.insert("severity".into(), "critical".into());
+    assert_eq!(room_for(&routes, default, &n), "!shop:example.com");
+
+    // First match wins.
+    n.common_labels.insert("team".into(), "database".into());
+    assert_eq!(room_for(&routes, default, &n), "!db:example.com");
+
+    // A label only one alert carries does not route.
+    let mut n = notification("firing", vec![firing("a"), firing("b")]);
+    n.alerts[0].labels.insert("team".into(), "database".into());
+    assert_eq!(room_for(&routes, default, &n), default);
+    assert_eq!(room_for(&[], default, &n), default);
 }

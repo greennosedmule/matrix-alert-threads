@@ -1,0 +1,42 @@
+# Example alert rules for the service itself. Send them to a receiver that
+# does not depend on it.
+groups:
+  - name: matrix-alert-threads
+    rules:
+      - alert: MatrixAlertThreadsDown
+        expr: up{job="matrix-alert-threads"} == 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: matrix-alert-threads is down
+          description: Alerts are not reaching Matrix. Alertmanager retries while a group keeps firing, and reconcile repairs the threads when the service is back.
+
+      - alert: MatrixAlertThreadsSendsFailing
+        expr: increase(matrix_alert_threads_matrix_send_failures_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: matrix-alert-threads cannot send to Matrix
+          description: Sends to the homeserver have been failing for 10 minutes. Check the service's log for the homeserver's error.
+
+      # Needs an alert that always fires and repeats often (the usual
+      # "Watchdog") routed to the service's receiver; without one, a quiet
+      # day looks the same as a broken webhook. Set the threshold to a few
+      # times that alert's repeat_interval.
+      - alert: MatrixAlertThreadsNoWebhook
+        expr: time() - matrix_alert_threads_last_webhook_timestamp_seconds > 3 * 3600
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Alertmanager has stopped reaching matrix-alert-threads
+          description: No authenticated webhook request has arrived for over three hours.
+
+      - alert: MatrixAlertThreadsReconcileFailing
+        expr: increase(matrix_alert_threads_reconcile_errors_total[30m]) > 2
+        labels:
+          severity: info
+        annotations:
+          summary: matrix-alert-threads cannot read Alertmanager's API

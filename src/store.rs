@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::episodes::Episode;
+use crate::episodes::{Episode, Labels};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -50,6 +50,54 @@ CREATE TABLE IF NOT EXISTS sends (
     sent_at    INTEGER NOT NULL
 );
 ";
+
+fn select(
+    c: &Connection,
+    filter: &str,
+    params: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<Stored>, StoreError> {
+    let sql = format!(
+        "SELECT id, group_key, receiver, room, root_event_id, opened_at, last_seen,
+                closed_at, group_labels, firing, resolved
+         FROM episodes {filter}"
+    );
+    let mut statement = c.prepare(&sql)?;
+    let rows = statement.query_map(params, |r| {
+        Ok((
+            Episode {
+                id: r.get(0)?,
+                group_key: r.get(1)?,
+                receiver: r.get(2)?,
+                opened_at: r.get(5)?,
+                last_seen: r.get(6)?,
+                closed_at: r.get(7)?,
+                group_labels: Default::default(),
+                firing: Default::default(),
+                resolved: Default::default(),
+            },
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(8)?,
+            r.get::<_, String>(9)?,
+            r.get::<_, String>(10)?,
+        ))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (mut episode, room, root_event_id, labels, firing, resolved) = row?;
+        // Labels are stored as JSON with sorted keys, so equal label sets
+        // are equal strings and can be compared in SQL.
+        episode.group_labels = serde_json::from_str(&labels)?;
+        episode.firing = serde_json::from_str(&firing)?;
+        episode.resolved = serde_json::from_str(&resolved)?;
+        found.push(Stored {
+            episode,
+            room,
+            root_event_id,
+        });
+    }
+    Ok(found)
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -96,46 +144,42 @@ impl Store {
     pub async fn latest(&self, group_key: &str) -> Result<Option<Stored>, StoreError> {
         let group_key = group_key.to_string();
         self.call(move |c| {
-            let row = c
-                .query_row(
-                    "SELECT id, group_key, receiver, room, root_event_id, opened_at, last_seen,
-                            closed_at, group_labels, firing, resolved
-                     FROM episodes WHERE group_key = ?1
-                     ORDER BY closed_at IS NULL DESC, opened_at DESC, rowid DESC LIMIT 1",
-                    params![group_key],
-                    |r| {
-                        Ok((
-                            Episode {
-                                id: r.get(0)?,
-                                group_key: r.get(1)?,
-                                receiver: r.get(2)?,
-                                opened_at: r.get(5)?,
-                                last_seen: r.get(6)?,
-                                closed_at: r.get(7)?,
-                                group_labels: Default::default(),
-                                firing: Default::default(),
-                                resolved: Default::default(),
-                            },
-                            r.get::<_, String>(3)?,
-                            r.get::<_, String>(4)?,
-                            r.get::<_, String>(8)?,
-                            r.get::<_, String>(9)?,
-                            r.get::<_, String>(10)?,
-                        ))
-                    },
-                )
-                .optional()?;
-            let Some((mut episode, room, root_event_id, labels, firing, resolved)) = row else {
-                return Ok(None);
-            };
-            episode.group_labels = serde_json::from_str(&labels)?;
-            episode.firing = serde_json::from_str(&firing)?;
-            episode.resolved = serde_json::from_str(&resolved)?;
-            Ok(Some(Stored {
-                episode,
-                room,
-                root_event_id,
-            }))
+            let mut found = select(
+                c,
+                "WHERE group_key = ?1
+                 ORDER BY closed_at IS NULL DESC, opened_at DESC, rowid DESC LIMIT 1",
+                params![group_key],
+            )?;
+            Ok(found.pop())
+        })
+        .await
+    }
+
+    /// Every open episode.
+    pub async fn open_episodes(&self) -> Result<Vec<Stored>, StoreError> {
+        self.call(|c| select(c, "WHERE closed_at IS NULL ORDER BY opened_at", params![]))
+            .await
+    }
+
+    /// An open episode that reconcile opened for this receiver and these
+    /// group labels and that no notification has claimed yet (it has no
+    /// `groupKey`). The webhook looks here before opening a thread, or a
+    /// group found by reconcile would get a second one.
+    pub async fn unclaimed(
+        &self,
+        receiver: &str,
+        group_labels: &Labels,
+    ) -> Result<Option<Stored>, StoreError> {
+        let receiver = receiver.to_string();
+        let labels = serde_json::to_string(group_labels)?;
+        self.call(move |c| {
+            let mut found = select(
+                c,
+                "WHERE closed_at IS NULL AND group_key = '' AND receiver = ?1
+                 AND group_labels = ?2 ORDER BY opened_at DESC LIMIT 1",
+                params![receiver, labels],
+            )?;
+            Ok(found.pop())
         })
         .await
     }
@@ -149,6 +193,7 @@ impl Store {
                                        last_seen, closed_at, group_labels, firing, resolved)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                  ON CONFLICT (id) DO UPDATE SET
+                    group_key = excluded.group_key,
                     last_seen = excluded.last_seen, closed_at = excluded.closed_at,
                     firing = excluded.firing, resolved = excluded.resolved",
                 params![
@@ -283,6 +328,34 @@ mod tests {
             store.latest(&key).await.unwrap().unwrap().episode.id,
             "open"
         );
+    }
+
+    #[tokio::test]
+    async fn open_episodes_and_unclaimed_ones_are_found() {
+        let store = Store::open_in_memory().unwrap();
+        store.save(&stored("closed", 100, Some(150))).await.unwrap();
+        store.save(&stored("open", 200, None)).await.unwrap();
+        let mut reconciled = stored("reconciled", 300, None);
+        reconciled.episode.group_key = String::new();
+        store.save(&reconciled).await.unwrap();
+
+        let open = store.open_episodes().await.unwrap();
+        let ids: Vec<&str> = open.iter().map(|s| s.episode.id.as_str()).collect();
+        assert_eq!(ids, ["open", "reconciled"]);
+
+        let labels = reconciled.episode.group_labels.clone();
+        let found = store.unclaimed("pager", &labels).await.unwrap().unwrap();
+        assert_eq!(found.episode.id, "reconciled");
+        assert_eq!(store.unclaimed("email", &labels).await.unwrap(), None);
+        assert_eq!(
+            store.unclaimed("pager", &Default::default()).await.unwrap(),
+            None
+        );
+
+        // Once a notification names it, it is no longer up for adoption.
+        reconciled.episode.group_key = "{}:{alertname=\"X\"}".into();
+        store.save(&reconciled).await.unwrap();
+        assert_eq!(store.unclaimed("pager", &labels).await.unwrap(), None);
     }
 
     #[tokio::test]
