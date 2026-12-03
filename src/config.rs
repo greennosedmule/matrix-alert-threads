@@ -18,6 +18,8 @@ pub const WEBHOOK_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_WEBHOOK_TOKEN";
 pub const MATRIX_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_MATRIX_TOKEN";
 /// Optional: only when Alertmanager's API requires a bearer token.
 pub const ALERTMANAGER_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_ALERTMANAGER_TOKEN";
+/// Required with an `[irm]` section: a Grafana service account token.
+pub const IRM_TOKEN_VAR: &str = "MATRIX_ALERT_THREADS_IRM_TOKEN";
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -69,6 +71,35 @@ pub struct Config {
     pub routes: Vec<Route>,
     /// Enables reconcile. Without it the service is webhook-only.
     pub alertmanager: Option<AlertmanagerConfig>,
+    /// Enables the Grafana Cloud IRM relay.
+    pub irm: Option<IrmConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IrmConfig {
+    /// The OnCall API URL shown in IRM's settings. Not the stack URL.
+    pub oncall_url: String,
+    /// The Grafana stack URL, `https://<stack>.grafana.net`.
+    pub grafana_url: String,
+    /// IDs of the IRM integrations that receive the same notifications as
+    /// this service.
+    pub integrations: Vec<String>,
+    #[serde(default = "default_irm_interval")]
+    pub interval_secs: u64,
+    /// Relay incident declarations and resolutions too.
+    #[serde(default = "default_true")]
+    pub incidents: bool,
+    #[serde(default)]
+    pub include_drills: bool,
+}
+
+fn default_irm_interval() -> u64 {
+    30
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -169,6 +200,25 @@ impl Config {
             if am.receivers.is_empty() || am.interval_secs == 0 {
                 return Err(ConfigError::Invalid(
                     "alertmanager needs at least one receiver and a positive interval_secs".into(),
+                ));
+            }
+        }
+        if let Some(irm) = &config.irm {
+            // The token is sent to both, so neither may be plain http.
+            if !(irm.oncall_url.starts_with("https://") && irm.grafana_url.starts_with("https://"))
+            {
+                return Err(ConfigError::Invalid(
+                    "irm.oncall_url and irm.grafana_url must be https URLs".into(),
+                ));
+            }
+            let ids_ok = !irm.integrations.is_empty()
+                && irm
+                    .integrations
+                    .iter()
+                    .all(|i| !i.is_empty() && i.chars().all(|c| c.is_ascii_alphanumeric()));
+            if !ids_ok || irm.interval_secs == 0 {
+                return Err(ConfigError::Invalid(
+                    "irm needs at least one integration ID (letters and digits) and a positive interval_secs".into(),
                 ));
             }
         }
@@ -289,6 +339,23 @@ mod tests {
         let alias =
             format!("{MINIMAL}\n[[routes]]\nroom = \"#db:example.com\"\nmatch = {{ a = \"b\" }}\n");
         assert!(Config::parse(&alias).is_err());
+        let irm = format!(
+            "{MINIMAL}
+            [irm]
+            oncall_url = \"https://oncall.example.com/oncall\"
+            grafana_url = \"https://stack.example.com\"
+            integrations = [\"CABC123\"]
+            "
+        );
+        let c = Config::parse(&irm).unwrap().irm.unwrap();
+        assert_eq!(
+            (c.interval_secs, c.incidents, c.include_drills),
+            (30, true, false)
+        );
+        assert!(Config::parse(&irm.replace("https://oncall", "http://oncall")).is_err());
+        assert!(Config::parse(&irm.replace("CABC123", "C/../x")).is_err());
+        assert!(Config::parse(&irm.replace("[\"CABC123\"]", "[]")).is_err());
+
         let no_receivers =
             format!("{MINIMAL}\n[alertmanager]\nurl = \"http://a.example.com\"\nreceivers = []\n");
         assert!(Config::parse(&no_receivers).is_err());

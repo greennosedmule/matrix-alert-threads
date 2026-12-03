@@ -5,6 +5,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use matrix_alert_threads::config::{self, Config};
+use matrix_alert_threads::irm::{self, Irm};
 use matrix_alert_threads::matrix::Matrix;
 use matrix_alert_threads::reconcile::{self, Alertmanager};
 use matrix_alert_threads::store::Store;
@@ -99,6 +100,16 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         let am = Alertmanager::new(&am_config.url, token)?;
         tracing::info!(url = %am_config.url, receivers = ?am_config.receivers, "reconcile enabled");
         tokio::spawn(reconcile::run(app.clone(), am, am_config));
+    }
+    if let Some(irm_config) = config.irm.clone() {
+        let token = config::secret(config::IRM_TOKEN_VAR)?;
+        let client = Irm::new(&irm_config.oncall_url, &irm_config.grafana_url, token)?;
+        tracing::info!(
+            integrations = ?irm_config.integrations,
+            incidents = irm_config.incidents,
+            "IRM relay enabled"
+        );
+        tokio::spawn(irm::run(app.clone(), client, irm_config));
     }
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
     tracing::info!(listen = %config.listen, path = webhook::WEBHOOK_PATH, "listening");

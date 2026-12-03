@@ -211,7 +211,8 @@ Element X Android with threads off, 2026-12-02).
 
 ### The structured field
 
-Every message carries `io.github.greennosedmule.matrix-alert-threads.alert`. On an edit it is inside
+Every message about an alert carries `io.github.greennosedmule.matrix-alert-threads.alert` (the IRM
+relay's messages carry another field instead; see "What the relay posts"). On an edit it is inside
 `m.new_content` only. Layout version 1:
 
 ```json
@@ -319,37 +320,126 @@ that are not (a repeat) are an edit or an `m.notice`.
 ## Grafana Cloud IRM (v0.3)
 
 IRM's outgoing webhooks reach only public URLs, so a service on a private
-network polls. All of this section is from documentation and the archived
-open-source OnCall repository; CHECK every field against the live API.
-
-### Incident API
-
-- `POST https://<stack>.grafana.net/api/plugins/grafana-irm-app/resources/api/v1/<Service>.<Method>`
-  with `Authorization: Bearer <service account token>` and a JSON body.
-- `IncidentsService.QueryIncidentPreviews` lists incidents; `QueryIncidents`
-  is deprecated. Setting `queryString` makes the other query fields ignored.
-  Page with the cursor (limit at most 100) and deduplicate on `incidentID`.
-- `ActivityService.QueryActivity` with `activityKind: ["contextAttached"]`
-  lists an incident's attached links. An incident declared from an alert group
-  carries that group's URL there; there is no first-class field linking the
-  two. Incidents declared by hand have no such link.
-- No read rate limit is documented; a 429 with `Retry-After` exists. Private
-  incidents return `common.forbidden` unless the account has a role in them.
-- Incidents have no fine-grained access control yet: reads depend on the
-  account's basic role.
+network polls. Items marked CHECK are from documentation and the archived
+open-source OnCall repository and have not been seen from a live API; the
+rest was read from a Grafana Cloud stack in December 2026. The relay parses
+all of it leniently: a missing field loses a detail, not the pass.
 
 ### OnCall API
 
 - Base URL is the OnCall API endpoint shown under IRM's settings, not the
   stack URL. Send `Authorization: Bearer <service account token>` and
-  `X-Grafana-URL: https://<stack>.grafana.net`.
-- `GET /api/v1/alert_groups` filters by `integration_id`, `state` and
-  `started_at`. Limit: 300 requests per minute per key.
+  `X-Grafana-URL: https://<stack>.grafana.net` (confirmed with a service
+  account token holding "Alert Groups Reader", a user reader role and
+  "Incident Access", and no basic role).
+- `GET /api/v1/alert_groups` filters by `integration_id`, `state` and `id`,
+  and answers `{"next": <url or null>, "results": [...]}`. Limit: 300
+  requests per minute per key (CHECK).
+- An alert group has `id`, `integration_id`, `alerts_count`, `state`,
+  `created_at`, `resolved_at`, `title`, `permalinks.web` and `labels`
+  (seen). `state` is `new`, `acknowledged`, `silenced` or `resolved`; IRM's
+  newer API and its screens say `firing` for `new`, and the relay accepts
+  both.
+- `acknowledged_by` and `resolved_by` name a user by ID, and are null when
+  nobody did it: a group resolved by Alertmanager's own resolve has
+  `resolved_by` null (seen), and one a person resolved names them (seen in a
+  live run: the relay posted the resolve with its author).
+- `GET /api/v1/users/<id>` gives `username`, among `email`, `role`,
+  `teams` and others (seen; the relay reads only the name).
 - `GET /api/v1/alerts/?alert_group_id=<id>` returns each alert's `payload`,
-  the raw body IRM received, which for an Alertmanager integration includes
-  `groupKey`, `groupLabels` and `commonLabels`. That is the join to an episode.
-- The alert-group object has no field naming its incident.
+  the raw body IRM received. For an Alertmanager integration it is the whole
+  webhook payload: `groupKey`, `groupLabels`, `commonLabels`, `receiver`,
+  `notification_reason` and the rest (seen). Each alert has `id`,
+  `alert_group_id`, `created_at` and `payload`. That is the join to an
+  episode.
+- The public alert-group object has no field naming its incident (CHECK).
+- Declaring an incident from an alert group does not change the group's
+  state, and the internal API's `grafana_incident_id` on the group stayed
+  null (seen), so the activity list is the only link.
+- IRM starts a new alert group for a group that fires again after resolving,
+  so alert groups and episodes pair up one to one; the relay tells them
+  apart by creation time.
 - Reading alert groups needs the `alert-groups:read` permission.
+
+### Incident API
+
+- `POST https://<stack>.grafana.net/api/plugins/grafana-irm-app/resources/api/v1/<Service>.<Method>`
+  with `Authorization: Bearer <service account token>` and a JSON body. It is
+  RPC over POST: the queries below change nothing.
+- `IncidentsService.QueryIncidentPreviews` with
+  `{"query": {"limit": 100, "orderDirection": "DESC"}}` answers
+  `{"cursor": {"hasMore", "nextValue"}, "incidentPreviews": [...], "query": {...}}`
+  (seen, with an empty list). `QueryIncidents` is deprecated. Setting
+  `queryString` makes the other query fields ignored.
+- A preview has `incidentID` (a string, `"1"` for a stack's first),
+  `title`, `status` (`active` seen; `resolved` is CHECK), `severityLabel`
+  (`"Minor"`), `isDrill`, `slug`, `createdTime`, `modifiedTime`,
+  `closedTime` and more (seen).
+- `ActivityService.QueryActivity` with `incidentID` and
+  `activityKind: ["contextAttached"]` lists an incident's attached links. An
+  incident declared from an alert group carries that group there: an item
+  with `activityKind: "contextAttached"`, `url` set to the alert group's
+  page (`…/a/grafana-irm-app/alert-groups/<id>`) and
+  `fieldValues.contextType: "genericURL"` (seen). The relay looks for such a
+  link, or an `alertGroupID` field, anywhere in the answer. Incidents declared by
+  hand have no such link. An unknown incident answers 404 with
+  `"code": "incidents.not_found"` (seen).
+- An incident's page is `https://<stack>.grafana.net/a/grafana-irm-app/incidents/<id>`
+  (CHECK), and an alert group's is its `permalinks.web`.
+- No read rate limit is documented; a 429 with `Retry-After` exists. Private
+  incidents return `common.forbidden` unless the account has a role in them.
+- Incidents have no fine-grained access control yet: reads depend on the
+  account's basic role.
+
+### What the relay posts
+
+An IRM state change is a thread reply carrying
+`io.github.greennosedmule.matrix-alert-threads.irm`, and no `.alert` field:
+
+```json
+{
+  "version": 1,
+  "event": "acknowledged",
+  "seq": 1,
+  "episode_id": "3f6c0a9d1e2b4c57",
+  "group_key": "{}:{alertname=\"HighLatency\", namespace=\"shop\"}",
+  "alert_group_id": "IABCDEFGH1234",
+  "state": "acknowledged",
+  "by": "alice",
+  "url": "https://example.grafana.net/a/grafana-irm-app/alert-groups/IABCDEFGH1234"
+}
+```
+
+- `event` is `acknowledged`, `unacknowledged`, `silenced`, `unsilenced`,
+  `resolved` or `reopened`. `state` is the alert group's state after it:
+  `firing`, `acknowledged`, `silenced` or `resolved`.
+- `seq` counts the changes relayed for the alert group, from 1.
+- `by` is the user's name, or null when IRM named nobody or the name could
+  not be read.
+
+An incident message carries `io.github.greennosedmule.matrix-alert-threads.incident`:
+
+```json
+{
+  "version": 1,
+  "event": "declared",
+  "incident_id": "42",
+  "title": "Shop is down",
+  "severity": "critical",
+  "status": "active",
+  "is_drill": false,
+  "url": "https://example.grafana.net/a/grafana-irm-app/incidents/42",
+  "episode_id": "3f6c0a9d1e2b4c57",
+  "alert_group_id": "IABCDEFGH1234"
+}
+```
+
+- `event` is `declared` or `resolved`.
+- `episode_id` is the episode whose thread the message is in, or null for an
+  incident that belongs to none; that message is not in a thread, and its
+  `resolved` message is a reply under it.
+- `alert_group_id` is the alert group the incident was declared from, or
+  null. It is set on `declared` only.
 
 ## Prior art
 

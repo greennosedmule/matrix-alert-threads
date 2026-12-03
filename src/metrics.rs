@@ -13,6 +13,10 @@ pub struct Metrics {
     /// By kind: `missing_thread`, `unseen_resolve`.
     pub reconcile_findings: IntCounterVec,
     pub reconcile_errors: IntCounter,
+    /// By kind: an alert group's change (`acknowledged`, …) or
+    /// `incident_declared`, `incident_resolved`.
+    pub irm_relayed: IntCounterVec,
+    pub irm_errors: IntCounter,
     pub last_webhook: IntGauge,
 }
 
@@ -76,6 +80,15 @@ impl Metrics {
                 "matrix_alert_threads_reconcile_errors_total",
                 "Reconcile passes that failed.",
             ),
+            irm_relayed: counter_vec(
+                "matrix_alert_threads_irm_relayed_total",
+                "IRM changes posted to Matrix, by kind.",
+                "kind",
+            ),
+            irm_errors: counter(
+                "matrix_alert_threads_irm_errors_total",
+                "IRM passes that failed.",
+            ),
             last_webhook: gauge(
                 "matrix_alert_threads_last_webhook_timestamp_seconds",
                 "Unix time of the last authenticated webhook request.",
@@ -90,6 +103,18 @@ impl Metrics {
         }
         for kind in ["missing_thread", "unseen_resolve"] {
             m.reconcile_findings.with_label_values(&[kind]);
+        }
+        for kind in [
+            "acknowledged",
+            "unacknowledged",
+            "silenced",
+            "unsilenced",
+            "resolved",
+            "reopened",
+            "incident_declared",
+            "incident_resolved",
+        ] {
+            m.irm_relayed.with_label_values(&[kind]);
         }
         m
     }

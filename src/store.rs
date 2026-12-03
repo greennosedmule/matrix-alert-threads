@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::episodes::{Episode, Labels};
+use crate::episodes::{Episode, IrmState, Labels};
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -49,7 +49,72 @@ CREATE TABLE IF NOT EXISTS sends (
     event_id   TEXT NOT NULL,
     sent_at    INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS irm_groups (
+    id         TEXT PRIMARY KEY,
+    group_key  TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    episode_id TEXT,
+    state      TEXT NOT NULL,
+    changes    INTEGER NOT NULL,
+    seen_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS irm_incidents (
+    id              TEXT PRIMARY KEY,
+    active          INTEGER NOT NULL,
+    room            TEXT NOT NULL,
+    thread_event_id TEXT NOT NULL,
+    episode_id      TEXT,
+    seen_at         INTEGER NOT NULL
+);
 ";
+
+/// An IRM alert group the relay has seen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrmGroup {
+    pub id: String,
+    /// From the Alertmanager payload IRM stored; empty if it held none.
+    pub group_key: String,
+    pub created_at: i64,
+    /// Unset until the episode's thread exists.
+    pub episode_id: Option<String>,
+    /// The state last relayed, or acted on by saying nothing.
+    pub state: IrmState,
+    /// How many changes were relayed. It goes into each message, so that a
+    /// second acknowledgement is not taken for a resend of the first.
+    pub changes: i64,
+    pub seen_at: i64,
+}
+
+/// An IRM incident the relay has seen. `thread_event_id` is the event its
+/// messages hang under: an episode's root, or the declaration message when
+/// the incident belongs to no episode. Both are empty for an incident first
+/// seen already resolved, which got no message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrmIncident {
+    pub id: String,
+    pub active: bool,
+    pub room: String,
+    pub thread_event_id: String,
+    pub episode_id: Option<String>,
+    pub seen_at: i64,
+}
+
+fn irm_group_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IrmGroup> {
+    let state: String = r.get(4)?;
+    Ok(IrmGroup {
+        id: r.get(0)?,
+        group_key: r.get(1)?,
+        created_at: r.get(2)?,
+        episode_id: r.get(3)?,
+        // Written only from `IrmState::as_str`; anything else is treated as
+        // resolved, which stops the relay from acting on the row.
+        state: IrmState::parse(&state).unwrap_or(IrmState::Resolved),
+        changes: r.get(5)?,
+        seen_at: r.get(6)?,
+    })
+}
+
+const IRM_GROUP_COLUMNS: &str = "id, group_key, created_at, episode_id, state, changes, seen_at";
 
 fn select(
     c: &Connection,
@@ -151,6 +216,117 @@ impl Store {
                 params![group_key],
             )?;
             Ok(found.pop())
+        })
+        .await
+    }
+
+    /// Every episode of this group, open or closed.
+    pub async fn episodes_for(&self, group_key: &str) -> Result<Vec<Stored>, StoreError> {
+        let group_key = group_key.to_string();
+        self.call(move |c| {
+            select(
+                c,
+                "WHERE group_key = ?1 ORDER BY opened_at",
+                params![group_key],
+            )
+        })
+        .await
+    }
+
+    pub async fn episode(&self, id: &str) -> Result<Option<Stored>, StoreError> {
+        let id = id.to_string();
+        self.call(move |c| Ok(select(c, "WHERE id = ?1", params![id])?.pop()))
+            .await
+    }
+
+    pub async fn irm_group(&self, id: &str) -> Result<Option<IrmGroup>, StoreError> {
+        let id = id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                &format!("SELECT {IRM_GROUP_COLUMNS} FROM irm_groups WHERE id = ?1"),
+                params![id],
+                irm_group_row,
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    /// The groups not yet known to be resolved: the ones still worth asking
+    /// IRM about.
+    pub async fn irm_groups_unresolved(&self) -> Result<Vec<IrmGroup>, StoreError> {
+        self.call(|c| {
+            let mut statement = c.prepare(&format!(
+                "SELECT {IRM_GROUP_COLUMNS} FROM irm_groups WHERE state != 'resolved' ORDER BY id"
+            ))?;
+            let rows = statement.query_map(params![], irm_group_row)?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .await
+    }
+
+    pub async fn save_irm_group(&self, group: &IrmGroup) -> Result<(), StoreError> {
+        let g = group.clone();
+        self.call(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO irm_groups
+                    (id, group_key, created_at, episode_id, state, changes, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    g.id,
+                    g.group_key,
+                    g.created_at,
+                    g.episode_id,
+                    g.state.as_str(),
+                    g.changes,
+                    g.seen_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn irm_incident(&self, id: &str) -> Result<Option<IrmIncident>, StoreError> {
+        let id = id.to_string();
+        self.call(move |c| {
+            Ok(c.query_row(
+                "SELECT id, active, room, thread_event_id, episode_id, seen_at
+                 FROM irm_incidents WHERE id = ?1",
+                params![id],
+                |r| {
+                    Ok(IrmIncident {
+                        id: r.get(0)?,
+                        active: r.get(1)?,
+                        room: r.get(2)?,
+                        thread_event_id: r.get(3)?,
+                        episode_id: r.get(4)?,
+                        seen_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()?)
+        })
+        .await
+    }
+
+    pub async fn save_irm_incident(&self, incident: &IrmIncident) -> Result<(), StoreError> {
+        let i = incident.clone();
+        self.call(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO irm_incidents
+                    (id, active, room, thread_event_id, episode_id, seen_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    i.id,
+                    i.active,
+                    i.room,
+                    i.thread_event_id,
+                    i.episode_id,
+                    i.seen_at
+                ],
+            )?;
+            Ok(())
         })
         .await
     }
@@ -265,7 +441,17 @@ impl Store {
                  AND episode_id NOT IN (SELECT id FROM episodes)",
                 params![before],
             )?;
-            Ok(episodes + sends)
+            // Finished IRM groups and incidents not seen since then. Ones
+            // still active are kept, like open episodes.
+            let groups = c.execute(
+                "DELETE FROM irm_groups WHERE state = 'resolved' AND seen_at < ?1",
+                params![before],
+            )?;
+            let incidents = c.execute(
+                "DELETE FROM irm_incidents WHERE active = 0 AND seen_at < ?1",
+                params![before],
+            )?;
+            Ok(episodes + sends + groups + incidents)
         })
         .await
     }
@@ -356,6 +542,68 @@ mod tests {
         reconciled.episode.group_key = "{}:{alertname=\"X\"}".into();
         store.save(&reconciled).await.unwrap();
         assert_eq!(store.unclaimed("pager", &labels).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn irm_groups_and_incidents_round_trip_and_prune() {
+        let store = Store::open_in_memory().unwrap();
+        store.save(&stored("e1", 100, Some(150))).await.unwrap();
+        store.save(&stored("e2", 300, None)).await.unwrap();
+        let key = stored("x", 0, None).episode.group_key;
+        let ids: Vec<String> = store
+            .episodes_for(&key)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|s| s.episode.id)
+            .collect();
+        assert_eq!(ids, ["e1", "e2"]);
+        assert_eq!(store.episode("e2").await.unwrap().unwrap().episode.id, "e2");
+        assert_eq!(store.episode("nope").await.unwrap(), None);
+
+        let mut group = IrmGroup {
+            id: "G1".into(),
+            group_key: key,
+            created_at: 301,
+            episode_id: None,
+            state: IrmState::Firing,
+            changes: 0,
+            seen_at: 301,
+        };
+        assert_eq!(store.irm_group("G1").await.unwrap(), None);
+        store.save_irm_group(&group).await.unwrap();
+        assert_eq!(store.irm_group("G1").await.unwrap(), Some(group.clone()));
+        assert_eq!(store.irm_groups_unresolved().await.unwrap().len(), 1);
+
+        group.episode_id = Some("e2".into());
+        group.state = IrmState::Resolved;
+        group.changes = 2;
+        store.save_irm_group(&group).await.unwrap();
+        assert_eq!(store.irm_group("G1").await.unwrap(), Some(group));
+        assert!(store.irm_groups_unresolved().await.unwrap().is_empty());
+
+        let mut incident = IrmIncident {
+            id: "42".into(),
+            active: true,
+            room: "!room:example.com".into(),
+            thread_event_id: "$root-e2".into(),
+            episode_id: Some("e2".into()),
+            seen_at: 310,
+        };
+        store.save_irm_incident(&incident).await.unwrap();
+        assert_eq!(
+            store.irm_incident("42").await.unwrap(),
+            Some(incident.clone())
+        );
+
+        // Active ones outlive a prune; finished ones do not.
+        store.prune(1000).await.unwrap();
+        assert!(store.irm_incident("42").await.unwrap().is_some());
+        assert_eq!(store.irm_group("G1").await.unwrap(), None);
+        incident.active = false;
+        store.save_irm_incident(&incident).await.unwrap();
+        store.prune(1000).await.unwrap();
+        assert_eq!(store.irm_incident("42").await.unwrap(), None);
     }
 
     #[tokio::test]

@@ -4,12 +4,12 @@ Posts Prometheus Alertmanager notifications into a Matrix room as threads: one
 thread per alert-group episode, kept up to date as alerts join, repeat and
 resolve.
 
-**Status: v0.2 in development.** Threads from the webhook, reconciling with
+**Status: v0.3 in development.** Threads from the webhook, reconciling with
 Alertmanager's API, metrics and room routing are built and tested, against
-mock servers and in a run against Alertmanager 0.35 and Synapse 1.165. The
-Grafana Cloud IRM relay is planned: see [PLAN.md](PLAN.md).
-[docs/reference.md](docs/reference.md) holds the API facts the code depends
-on.
+mock servers and in runs against Alertmanager 0.35 and Synapse 1.165. The
+Grafana Cloud IRM relay is built and tested against a mock IRM only: see
+[PLAN.md](PLAN.md). [docs/reference.md](docs/reference.md) holds the API
+facts the code depends on, and says which are still unconfirmed.
 
 ## Why
 
@@ -35,11 +35,14 @@ data from the event.
   while the service or the homeserver was down still gets its thread, and a
   thread whose resolve was lost still gets closed.
 - Alert groups can be routed to different rooms by label.
+- Optionally it relays Grafana Cloud IRM into the same threads: who
+  acknowledged, silenced or resolved the alert group, and incidents declared
+  from it.
 - Every message carries the alert as structured data in a custom content
   field, described in [docs/reference.md](docs/reference.md).
 
 It only sends. It never reads the room, creates no rooms, and writes nothing
-to Alertmanager: reconcile only reads.
+to Alertmanager or IRM: reconcile and the IRM relay only read.
 
 ## Running it
 
@@ -100,6 +103,28 @@ Alertmanager's API cannot be read, nothing is changed. Alerts that fired and
 resolved entirely during an outage are not recovered: the API no longer
 lists them.
 
+### Grafana Cloud IRM
+
+For an installation whose Alertmanager also pages through Grafana Cloud IRM.
+IRM cannot call a service on a private network, so with an `[irm]` section
+the service polls it, every 30 seconds by default, and posts in the thread:
+
+- "Acknowledged in IRM by …", and the same for silenced, resolved by a
+  person, and each of those taken back. A resolve that IRM made itself,
+  because Alertmanager's resolve reached it, is not repeated;
+- "Incident declared" and "Incident resolved" for an incident declared from
+  the alert group. An incident declared by hand has no alert group, and goes
+  to `matrix.room` as a message of its own.
+
+An IRM alert group is matched to a thread by the `groupKey` of the
+notification IRM stored. That only lines up when IRM and this service get
+the same notifications: make both webhooks of one receiver, as under
+[Alertmanager](#alertmanager).
+
+Put a Grafana service account token in `MATRIX_ALERT_THREADS_IRM_TOKEN`. It
+needs to read alert groups, users and incidents, and nothing more. See
+[examples/config.toml](examples/config.toml) for the section.
+
 ### Rooms
 
 Everything goes to `matrix.room` unless a `[[routes]]` entry matches the
@@ -116,6 +141,8 @@ stays in the room its thread was opened in. Every room is checked on start.
 | `matrix_alert_threads_open_episodes` | Threads currently open |
 | `matrix_alert_threads_reconcile_findings_total{kind}` | Repairs made: `missing_thread`, `unseen_resolve` |
 | `matrix_alert_threads_reconcile_errors_total` | Reconcile passes that failed |
+| `matrix_alert_threads_irm_relayed_total{kind}` | IRM changes posted: `acknowledged`, `silenced`, `resolved`, `incident_declared` and so on |
+| `matrix_alert_threads_irm_errors_total` | IRM passes that failed |
 | `matrix_alert_threads_last_webhook_timestamp_seconds` | When Alertmanager last reached the webhook |
 
 [examples/alert-rules.yml](examples/alert-rules.yml) has rules for the
@@ -151,7 +178,8 @@ tokens stay out of the log at every level.
   timeline as a reply quoting the alert.
 - `m.text` messages notify phones under default settings; `m.notice` messages
   and edits do not. The `[messages]` section of the config sets the type of
-  each kind of update, so you choose which ones buzz.
+  each kind of update, so you choose which ones buzz. IRM state changes are
+  `m.notice` unless you change them.
 
 ## Development
 

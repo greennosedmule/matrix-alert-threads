@@ -445,3 +445,132 @@ pub fn close_unseen(e: &Episode, now: i64) -> (Episode, Vec<Action>) {
         vec![Action::Reply(Reply::Resolved), Action::EditRoot],
     )
 }
+
+// The IRM relay's decisions. They are here, with the rest, so that they can
+// be tested without IRM.
+
+/// An IRM alert group's state. IRM's API calls the first one `new` and its
+/// screens call it firing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IrmState {
+    Firing,
+    Acknowledged,
+    Silenced,
+    Resolved,
+}
+
+impl IrmState {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "new" | "firing" => Some(Self::Firing),
+            "acknowledged" => Some(Self::Acknowledged),
+            "silenced" => Some(Self::Silenced),
+            "resolved" => Some(Self::Resolved),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Firing => "firing",
+            Self::Acknowledged => "acknowledged",
+            Self::Silenced => "silenced",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+/// A change of an IRM alert group's state that is worth a line in the thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrmChange {
+    Acknowledged,
+    Unacknowledged,
+    Silenced,
+    Unsilenced,
+    Resolved,
+    Reopened,
+}
+
+impl IrmChange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Acknowledged => "acknowledged",
+            Self::Unacknowledged => "unacknowledged",
+            Self::Silenced => "silenced",
+            Self::Unsilenced => "unsilenced",
+            Self::Resolved => "resolved",
+            Self::Reopened => "reopened",
+        }
+    }
+}
+
+/// What to say when a group last relayed as `relayed` is now `current`. A
+/// group nothing has been said about counts as firing.
+///
+/// A resolve is relayed only when a person did it. IRM also resolves a group
+/// when Alertmanager's resolve reaches it, and the thread has that already:
+/// saying it twice would make every resolved alert look hand-closed.
+pub fn irm_change(relayed: IrmState, current: IrmState, by_user: bool) -> Option<IrmChange> {
+    use IrmState::*;
+    match (relayed, current) {
+        (a, b) if a == b => None,
+        (_, Acknowledged) => Some(IrmChange::Acknowledged),
+        (_, Silenced) => Some(IrmChange::Silenced),
+        (_, Resolved) => by_user.then_some(IrmChange::Resolved),
+        (Acknowledged, Firing) => Some(IrmChange::Unacknowledged),
+        (Silenced, Firing) => Some(IrmChange::Unsilenced),
+        (Resolved, Firing) => Some(IrmChange::Reopened),
+        (Firing, Firing) => None,
+    }
+}
+
+/// IRM and this service receive the same notification, but not at the same
+/// instant, so an alert group's creation time is matched to an episode's
+/// span with this much slack on either side.
+pub const IRM_MATCH_SLACK_SECS: i64 = 300;
+
+/// The episode an IRM alert group belongs to, among the episodes that share
+/// its `groupKey`: the latest one that had opened by the time the group was
+/// created and had not closed before it. Without the time test a new alert
+/// group would be matched to the previous episode of the same group while
+/// this service is still waiting for the notification.
+pub fn irm_episode<'a>(
+    episodes: impl IntoIterator<Item = &'a Episode>,
+    group_created_at: i64,
+) -> Option<&'a Episode> {
+    episodes
+        .into_iter()
+        .filter(|e| e.opened_at <= group_created_at + IRM_MATCH_SLACK_SECS)
+        .filter(|e| {
+            e.closed_at
+                .is_none_or(|closed| group_created_at <= closed + IRM_MATCH_SLACK_SECS)
+        })
+        .max_by_key(|e| e.opened_at)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IncidentChange {
+    Declared,
+    Resolved,
+}
+
+impl IncidentChange {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Declared => "declared",
+            Self::Resolved => "resolved",
+        }
+    }
+}
+
+/// `known` is whether the incident was active when last seen, or `None` for
+/// one never seen. An incident first seen already resolved is old news and
+/// gets no message, and one reopened is not announced a second time.
+pub fn incident_change(known: Option<bool>, active: bool) -> Option<IncidentChange> {
+    match (known, active) {
+        (None, true) => Some(IncidentChange::Declared),
+        (Some(true), false) => Some(IncidentChange::Resolved),
+        _ => None,
+    }
+}

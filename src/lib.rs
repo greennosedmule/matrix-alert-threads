@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod episodes;
+pub mod irm;
 pub mod matrix;
 pub mod metrics;
 pub mod reconcile;

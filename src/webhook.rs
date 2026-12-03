@@ -301,7 +301,7 @@ pub async fn refresh_open_gauge(app: &App) {
 /// of message and its content. The same message is therefore never sent
 /// twice, by the store's record first and by the homeserver's own
 /// transaction check if the record was lost.
-fn txn_id(episode_id: &str, kind: &str, content: Option<&Value>) -> String {
+pub(crate) fn txn_id(episode_id: &str, kind: &str, content: Option<&Value>) -> String {
     let mut h = Sha256::new();
     h.update(episode_id.as_bytes());
     h.update([0]);
@@ -315,7 +315,7 @@ fn txn_id(episode_id: &str, kind: &str, content: Option<&Value>) -> String {
     format!("mat-{}", hex(&h.finalize()[..16]))
 }
 
-async fn send_once(
+pub(crate) async fn send_once(
     app: &App,
     room: &str,
     episode_id: &str,

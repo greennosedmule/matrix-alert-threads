@@ -28,6 +28,10 @@ room = "!alerts:example.com"
 root = "m.text"
 joined = "m.text"
 partly_resolved = "m.text"
+# With the IRM relay: an alert group acknowledged, silenced or resolved by a
+# person, and an incident declared or resolved.
+irm = "m.notice"
+incident = "m.text"
 resolved = "m.text"
 
 # Optional: other rooms for alert groups with particular labels. The first
@@ -58,3 +62,23 @@ resolved = "m.text"
 # # How long a difference must stand before it is acted on. Keep it longer
 # # than the route's group_wait.
 # grace_secs = 120
+
+# Optional: relay Grafana Cloud IRM into the threads, read-only. The service
+# polls IRM, since IRM cannot call a private network. It posts who
+# acknowledged, silenced or resolved an alert group, and incidents declared
+# from one. The IRM integration must receive the same notifications as this
+# service (both as webhooks of one Alertmanager receiver), because the two
+# are matched by the notification's groupKey.
+# Set MATRIX_ALERT_THREADS_IRM_TOKEN to a Grafana service account token that
+# can read alert groups, users and incidents.
+#
+# [irm]
+# # The OnCall API URL shown in IRM's settings, not the stack URL.
+# oncall_url = "https://oncall.example.com/oncall"
+# grafana_url = "https://example.grafana.net"
+# # IDs of the Alertmanager integrations in IRM.
+# integrations = ["CABCDEFGH1234"]
+# interval_secs = 30
+# # Incident declarations and resolutions. Drills are left out unless asked.
+# incidents = true
+# include_drills = false

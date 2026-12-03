@@ -8,7 +8,9 @@
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::episodes::{Alert, Episode, Notification, Origin, Reply, Status};
+use crate::episodes::{
+    Alert, Episode, IncidentChange, IrmChange, IrmState, Notification, Origin, Reply, Status,
+};
 
 /// Prefix of the structured content fields (`<prefix>.alert`). Consumers
 /// match on it: do not change the value without being asked.
@@ -55,6 +57,10 @@ pub struct MessageTypes {
     pub joined: MsgType,
     pub partly_resolved: MsgType,
     pub resolved: MsgType,
+    /// An IRM alert group acknowledged, silenced or resolved by a person.
+    pub irm: MsgType,
+    /// An IRM incident declared or resolved.
+    pub incident: MsgType,
 }
 
 impl Default for MessageTypes {
@@ -64,6 +70,10 @@ impl Default for MessageTypes {
             joined: MsgType::Text,
             partly_resolved: MsgType::Text,
             resolved: MsgType::Text,
+            // Whoever acknowledged an alert knows they did; the rest of the
+            // room can read it without their phones buzzing.
+            irm: MsgType::Notice,
+            incident: MsgType::Text,
         }
     }
 }
@@ -154,6 +164,16 @@ pub fn edit(
 }
 
 fn message(msgtype: MsgType, plain: &str, html: &str, field: Value) -> Map<String, Value> {
+    named_message(msgtype, plain, html, "alert", field)
+}
+
+fn named_message(
+    msgtype: MsgType,
+    plain: &str,
+    html: &str,
+    field_name: &str,
+    field: Value,
+) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("msgtype".into(), msgtype.as_str().into());
     m.insert("body".into(), plain.into());
@@ -162,8 +182,138 @@ fn message(msgtype: MsgType, plain: &str, html: &str, field: Value) -> Map<Strin
     // Empty on purpose: it states that nobody is mentioned, whatever the
     // alert text says.
     m.insert("m.mentions".into(), json!({}));
-    m.insert(format!("{FIELD_PREFIX}.alert"), field);
+    m.insert(format!("{FIELD_PREFIX}.{field_name}"), field);
     m
+}
+
+fn in_thread(content: &mut Map<String, Value>, root_event_id: &str) {
+    content.insert(
+        "m.relates_to".into(),
+        json!({
+            "rel_type": "m.thread",
+            "event_id": root_event_id,
+            "is_falling_back": true,
+            "m.in_reply_to": {"event_id": root_event_id},
+        }),
+    );
+}
+
+/// A line of text followed by a link, when the URL is one that may be linked.
+fn with_link(text: &str, label: &str, url: &str) -> Line {
+    let mut line = Line::text(text);
+    if let Some(url) = safe_url(url) {
+        line.plain.push_str(&format!(" ({label}: {url})"));
+        line.html
+            .push_str(&format!(" (<a href=\"{}\">{label}</a>)", escape(url)));
+    }
+    line
+}
+
+/// An IRM alert group as the relay read it. Its text comes from IRM and is
+/// as untrusted as an alert's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrmGroupView<'a> {
+    pub id: &'a str,
+    pub state: IrmState,
+    pub url: &'a str,
+    /// The person who made the change, when IRM names one.
+    pub by: Option<&'a str>,
+}
+
+/// A thread reply saying what happened to the episode's IRM alert group.
+/// `seq` counts the changes relayed for this group, so that two messages
+/// with the same words are still two messages.
+pub fn irm_reply(
+    ep: &Episode,
+    group: &IrmGroupView<'_>,
+    change: IrmChange,
+    seq: i64,
+    root_event_id: &str,
+    msgtype: MsgType,
+) -> Value {
+    let what = match change {
+        IrmChange::Acknowledged => "Acknowledged in IRM",
+        IrmChange::Unacknowledged => "No longer acknowledged in IRM",
+        IrmChange::Silenced => "Silenced in IRM",
+        IrmChange::Unsilenced => "No longer silenced in IRM",
+        IrmChange::Resolved => "Resolved in IRM",
+        IrmChange::Reopened => "Reopened in IRM",
+    };
+    let by = group.by.map(|name| first_line(name, MAX_LABEL_TEXT));
+    let text = match &by {
+        Some(name) => format!("{what} by {name}"),
+        None => what.to_string(),
+    };
+    let line = with_link(&text, "alert group", group.url);
+    let field = json!({
+        "version": FIELD_VERSION,
+        "event": change.as_str(),
+        "seq": seq,
+        "episode_id": ep.id,
+        "group_key": ep.group_key,
+        "alert_group_id": group.id,
+        "state": group.state,
+        "by": by,
+        "url": safe_url(group.url),
+    });
+    let mut content = named_message(msgtype, &line.plain, &line.html, "irm", field);
+    in_thread(&mut content, root_event_id);
+    Value::Object(content)
+}
+
+/// An IRM incident as the relay read it. Untrusted, like alert text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncidentView<'a> {
+    pub id: &'a str,
+    pub title: &'a str,
+    pub severity: &'a str,
+    pub status: &'a str,
+    pub is_drill: bool,
+    pub url: &'a str,
+    /// The alert group it was declared from, if any.
+    pub alert_group_id: Option<&'a str>,
+}
+
+/// "Incident declared" or "Incident resolved". With `thread` it is a reply
+/// there (an episode's thread, or under the declaration); without, it is a
+/// message of its own in the room.
+pub fn incident(
+    inc: &IncidentView<'_>,
+    change: IncidentChange,
+    episode_id: Option<&str>,
+    thread: Option<&str>,
+    msgtype: MsgType,
+) -> Value {
+    let what = match (change, inc.is_drill) {
+        (IncidentChange::Declared, false) => "Incident declared",
+        (IncidentChange::Declared, true) => "Drill incident declared",
+        (IncidentChange::Resolved, false) => "Incident resolved",
+        (IncidentChange::Resolved, true) => "Drill incident resolved",
+    };
+    let title = first_line(inc.title, MAX_SUMMARY_TEXT);
+    let severity = first_line(inc.severity, MAX_LABEL_TEXT);
+    let mut text = format!("{what}: {title}");
+    if !severity.is_empty() {
+        text.push_str(&format!(" [{severity}]"));
+    }
+    let line = with_link(&text, "incident", inc.url);
+    let field = json!({
+        "version": FIELD_VERSION,
+        "event": change.as_str(),
+        "incident_id": inc.id,
+        "title": clip(inc.title, MAX_ANNOTATION_CHARS),
+        "severity": severity,
+        "status": first_line(inc.status, MAX_LABEL_TEXT),
+        "is_drill": inc.is_drill,
+        "url": safe_url(inc.url),
+        "episode_id": episode_id,
+        "alert_group_id": inc.alert_group_id,
+    });
+    let mut content = named_message(msgtype, &line.plain, &line.html, "incident", field);
+    if let Some(root) = thread {
+        in_thread(&mut content, root);
+    }
+    Value::Object(content)
 }
 
 /// Builds the content with as many alerts in the structured field as fit.

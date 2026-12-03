@@ -144,8 +144,8 @@ SQLite, one file:
 
 - `episodes`: `group_key`, receiver, episode ID, room, root event ID,
   fingerprints, status, opened and closed times, last payload hash;
-- `irm_links` (v0.3): episode to IRM alert group and incident IDs, and the
-  last IRM state posted.
+- `irm_groups` and `irm_incidents` (v0.3): each IRM alert group and incident
+  seen, the episode it belongs to, and the last state posted.
 
 Losing the file loses only the ability to attach updates to old threads; the
 next notification opens new ones.
@@ -255,7 +255,13 @@ Layout (one crate; split into a workspace only if it earns it):
    Built. Reconcile waits out a grace period before acting, and an episode
    it opens is adopted by the group's next notification, which brings the
    `groupKey` the API does not give.
-3. **v0.3**: IRM relay.
+3. **v0.3**: IRM relay. Built against a mock IRM. It lists the active alert
+   groups of the configured integrations and asks by ID about one it was
+   following that has left those lists; a resolve is relayed only when a
+   person made it. An incident's alert group is found by scanning its
+   attached context for an alert group ID or link. Not yet run against a
+   live IRM with a service account token, and no real incident has been
+   read: see the CHECK items in `docs/reference.md`.
 
 Later, each needing its own design: reactions that create a silence or an IRM
 acknowledgement (this needs a receive path and write credentials), and E2EE.

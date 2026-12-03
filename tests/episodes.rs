@@ -1,8 +1,9 @@
 //! The state machine against sequences of synthetic notifications.
 
 use matrix_alert_threads::episodes::{
-    Action, DUPLICATE_WINDOW_SECS, Episode, Finding, Ignored, Labels, Notification, Outcome, Reply,
-    Route, close_unseen, confirmed, reason_agrees, reconcile, room_for, step,
+    Action, DUPLICATE_WINDOW_SECS, Episode, Finding, IRM_MATCH_SLACK_SECS, Ignored, IncidentChange,
+    IrmChange, IrmState, Labels, Notification, Outcome, Reply, Route, close_unseen, confirmed,
+    incident_change, irm_change, irm_episode, reason_agrees, reconcile, room_for, step,
 };
 use serde_json::{Value, json};
 
@@ -519,4 +520,123 @@ fn routes_pick_the_room_by_group_and_common_labels() {
     n.alerts[0].labels.insert("team".into(), "database".into());
     assert_eq!(room_for(&routes, default, &n), default);
     assert_eq!(room_for(&[], default, &n), default);
+}
+
+fn episode_at(id: &str, opened_at: i64, closed_at: Option<i64>) -> Episode {
+    Episode {
+        id: id.into(),
+        group_key: "{}:{alertname=\"HighLatency\"}".into(),
+        receiver: "pager".into(),
+        group_labels: Labels::new(),
+        opened_at,
+        last_seen: opened_at,
+        closed_at,
+        firing: Default::default(),
+        resolved: Default::default(),
+    }
+}
+
+#[test]
+fn irm_state_changes_are_relayed_once_each() {
+    use IrmState::*;
+    // Nothing said yet counts as firing.
+    assert_eq!(irm_change(Firing, Firing, false), None);
+    assert_eq!(
+        irm_change(Firing, Acknowledged, true),
+        Some(IrmChange::Acknowledged)
+    );
+    assert_eq!(irm_change(Acknowledged, Acknowledged, true), None);
+    assert_eq!(
+        irm_change(Acknowledged, Firing, false),
+        Some(IrmChange::Unacknowledged)
+    );
+    assert_eq!(
+        irm_change(Firing, Silenced, true),
+        Some(IrmChange::Silenced)
+    );
+    assert_eq!(
+        irm_change(Silenced, Firing, false),
+        Some(IrmChange::Unsilenced)
+    );
+    assert_eq!(
+        irm_change(Silenced, Acknowledged, true),
+        Some(IrmChange::Acknowledged)
+    );
+    assert_eq!(
+        irm_change(Resolved, Firing, false),
+        Some(IrmChange::Reopened)
+    );
+}
+
+#[test]
+fn an_irm_resolve_is_relayed_only_when_a_person_did_it() {
+    use IrmState::*;
+    assert_eq!(
+        irm_change(Acknowledged, Resolved, true),
+        Some(IrmChange::Resolved)
+    );
+    // Resolved by Alertmanager's own resolve: the thread has said so.
+    assert_eq!(irm_change(Acknowledged, Resolved, false), None);
+    assert_eq!(irm_change(Firing, Resolved, false), None);
+}
+
+#[test]
+fn irm_states_parse_from_the_api_names() {
+    assert_eq!(IrmState::parse("new"), Some(IrmState::Firing));
+    assert_eq!(IrmState::parse("firing"), Some(IrmState::Firing));
+    assert_eq!(
+        IrmState::parse("acknowledged"),
+        Some(IrmState::Acknowledged)
+    );
+    assert_eq!(IrmState::parse("silenced"), Some(IrmState::Silenced));
+    assert_eq!(IrmState::parse("resolved"), Some(IrmState::Resolved));
+    assert_eq!(IrmState::parse("escalated"), None);
+    for s in [
+        IrmState::Firing,
+        IrmState::Acknowledged,
+        IrmState::Silenced,
+        IrmState::Resolved,
+    ] {
+        assert_eq!(IrmState::parse(s.as_str()), Some(s));
+    }
+}
+
+#[test]
+fn an_irm_alert_group_matches_the_episode_it_was_created_in() {
+    let first = episode_at("first", T0, Some(T0 + 600));
+    let second = episode_at("second", T0 + 7200, None);
+    let all = [first.clone(), second.clone()];
+
+    assert_eq!(
+        irm_episode(&all, T0 + 2).map(|e| e.id.as_str()),
+        Some("first")
+    );
+    // IRM got the notification a moment before this service did.
+    assert_eq!(
+        irm_episode(&all, T0 - 3).map(|e| e.id.as_str()),
+        Some("first")
+    );
+    assert_eq!(
+        irm_episode(&all, T0 + 7201).map(|e| e.id.as_str()),
+        Some("second")
+    );
+    // Created long after the first closed and before the second opened:
+    // the notification for it has not arrived, so there is nothing to match.
+    assert_eq!(irm_episode(&all, T0 + 3600), None);
+    assert_eq!(irm_episode(&all, T0 - IRM_MATCH_SLACK_SECS - 1), None);
+    assert_eq!(irm_episode(&[] as &[Episode], T0), None);
+}
+
+#[test]
+fn incidents_are_announced_once_and_closed_once() {
+    assert_eq!(incident_change(None, true), Some(IncidentChange::Declared));
+    assert_eq!(incident_change(Some(true), true), None);
+    assert_eq!(
+        incident_change(Some(true), false),
+        Some(IncidentChange::Resolved)
+    );
+    // First seen already resolved, and one reopened later.
+    assert_eq!(incident_change(None, false), None);
+    assert_eq!(incident_change(Some(false), false), None);
+    assert_eq!(incident_change(Some(false), true), None);
 }
