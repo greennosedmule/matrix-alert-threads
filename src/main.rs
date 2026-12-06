@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use clap::Parser;
 use matrix_alert_threads::config::{self, Config};
 use matrix_alert_threads::irm::{self, Irm};
-use matrix_alert_threads::matrix::Matrix;
+use matrix_alert_threads::matrix::{Matrix, MatrixError};
 use matrix_alert_threads::reconcile::{self, Alertmanager};
 use matrix_alert_threads::store::Store;
 use matrix_alert_threads::webhook::{self, App};
@@ -79,7 +79,7 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // never invited to, or an encrypted one, stops the start instead of
     // losing an alert later.
     for room in config.rooms() {
-        let user = matrix.prepare(room).await?;
+        let user = prepare(&matrix, room).await?;
         tracing::info!(%user, %room, "Matrix room ready");
     }
 
@@ -117,6 +117,30 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         .with_graceful_shutdown(shutdown())
         .await?;
     Ok(())
+}
+
+/// How often, and how far apart, the room check is retried when the
+/// homeserver cannot be reached at all.
+const STARTUP_RETRIES: u32 = 15;
+const STARTUP_RETRY_DELAY: Duration = Duration::from_secs(2);
+
+/// Checks a room, waiting out a network that is not ready. Under a
+/// Kubernetes network policy a new pod's first connections are refused for
+/// a moment, and exiting on that would restart the pod on every rollout. An
+/// answer from the homeserver, good or bad, is final: only a failure to
+/// connect is retried.
+async fn prepare(matrix: &Matrix, room: &str) -> Result<String, MatrixError> {
+    let mut left = STARTUP_RETRIES;
+    loop {
+        match matrix.prepare(room).await {
+            Err(MatrixError::Transport(e)) if left > 0 => {
+                left -= 1;
+                tracing::debug!(error = %e, "homeserver not reachable yet; retrying");
+                tokio::time::sleep(STARTUP_RETRY_DELAY).await;
+            }
+            other => return other,
+        }
+    }
 }
 
 /// Finishes requests in flight on SIGTERM or Ctrl-C, so a notification being

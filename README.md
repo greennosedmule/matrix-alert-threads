@@ -72,7 +72,7 @@ the public network.
 ### Container
 
 Each release is published as
-`ghcr.io/greennosedmule/matrix-alert-threads:<version>`, for example `:0.3.0`.
+`ghcr.io/greennosedmule/matrix-alert-threads:<version>`, for example `:0.3.1`.
 There is no `latest` tag: pin a version.
 
 ```
@@ -80,7 +80,7 @@ podman run --rm -p 8080:8080 \
   -v ./config.toml:/etc/matrix-alert-threads/config.toml:ro \
   -v matrix-alert-threads-data:/data \
   -e MATRIX_ALERT_THREADS_WEBHOOK_TOKEN -e MATRIX_ALERT_THREADS_MATRIX_TOKEN \
-  ghcr.io/greennosedmule/matrix-alert-threads:0.3.0
+  ghcr.io/greennosedmule/matrix-alert-threads:0.3.1
 ```
 
 To build it yourself: `podman build -t matrix-alert-threads -f Containerfile .`

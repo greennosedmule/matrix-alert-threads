@@ -1,6 +1,6 @@
 [package]
 name = "matrix-alert-threads"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Alertmanager notifications as Matrix threads, one thread per alert-group episode"
 license = "Apache-2.0"
