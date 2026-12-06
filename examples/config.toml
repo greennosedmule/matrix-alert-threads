@@ -20,6 +20,9 @@ homeserver = "https://matrix.example.com"
 room = "!alerts:example.com"
 # Only with an appservice token: the user to act as.
 # user_id = "@alerts:example.com"
+# Show the bot as online while the service runs, so the room tells you it is
+# there. It goes offline a minute or two after the service stops.
+# presence = true
 
 # The message type of each kind of update. "m.text" notifies phones under
 # default settings and "m.notice" does not. A repeat only edits the root,

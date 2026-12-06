@@ -395,6 +395,47 @@ async fn start_joins_the_room_and_accepts_an_unencrypted_one() {
 }
 
 #[tokio::test]
+async fn presence_is_set_for_the_bot_with_a_plain_put() {
+    let server = MockServer::start().await;
+    for state in ["online", "offline"] {
+        Mock::given(method("PUT"))
+            .and(path(
+                "/_matrix/client/v3/presence/%40bot%3Aexample.com/status",
+            ))
+            .and(header("authorization", "Bearer matrix-token"))
+            .and(body_string_contains(format!(r#""presence":"{state}""#)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({})))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let matrix = Matrix::new(&server.uri(), Secret::new("matrix-token"), None).unwrap();
+    matrix.set_presence("@bot:example.com", true).await.unwrap();
+    matrix
+        .set_presence("@bot:example.com", false)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_refused_presence_is_an_error_and_not_a_panic() {
+    let server = MockServer::start().await;
+    Mock::given(method("PUT"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"errcode": "M_FORBIDDEN", "error": "no"})),
+        )
+        .mount(&server)
+        .await;
+    let matrix = Matrix::new(&server.uri(), Secret::new("matrix-token"), None).unwrap();
+    let err = matrix
+        .set_presence("@bot:example.com", true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MatrixError::Api { status: 403, .. }), "{err}");
+}
+
+#[tokio::test]
 async fn start_refuses_an_encrypted_room() {
     let server = homeserver_for_prepare(
         ResponseTemplate::new(200).set_body_json(json!({"algorithm": "m.megolm.v1.aes-sha2"})),

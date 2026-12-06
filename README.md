@@ -72,7 +72,7 @@ the public network.
 ### Container
 
 Each release is published as
-`ghcr.io/greennosedmule/matrix-alert-threads:<version>`, for example `:0.3.1`.
+`ghcr.io/greennosedmule/matrix-alert-threads:<version>`, for example `:0.3.2`.
 There is no `latest` tag: pin a version.
 
 ```
@@ -80,7 +80,7 @@ podman run --rm -p 8080:8080 \
   -v ./config.toml:/etc/matrix-alert-threads/config.toml:ro \
   -v matrix-alert-threads-data:/data \
   -e MATRIX_ALERT_THREADS_WEBHOOK_TOKEN -e MATRIX_ALERT_THREADS_MATRIX_TOKEN \
-  ghcr.io/greennosedmule/matrix-alert-threads:0.3.1
+  ghcr.io/greennosedmule/matrix-alert-threads:0.3.2
 ```
 
 To build it yourself: `podman build -t matrix-alert-threads -f Containerfile .`
@@ -135,6 +135,14 @@ needs to read alert groups, users and incidents, and nothing more. See
 Everything goes to `matrix.room` unless a `[[routes]]` entry matches the
 group's labels; see [examples/config.toml](examples/config.toml). An episode
 stays in the room its thread was opened in. Every room is checked on start.
+
+### Presence
+
+The service never syncs, so a homeserver shows the bot as offline. With
+`presence = true` under `[matrix]` it tells the homeserver every 30 seconds
+that the bot is online, and says "offline" when it shuts down. If the
+process dies instead, the homeserver drops the bot to offline within a
+minute or two. Homeservers with presence turned off ignore this.
 
 ### Metrics
 

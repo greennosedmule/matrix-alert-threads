@@ -131,8 +131,13 @@ user in its namespace by adding `?user_id=@bot:example.com` to every call.
 | Join a room after an invite | `POST /_matrix/client/v3/join/{roomId}` with `{}` |
 | Is the room encrypted | `GET /_matrix/client/v3/rooms/{roomId}/state/m.room.encryption/` (404 `M_NOT_FOUND` means no) |
 | Send a message | `PUT /_matrix/client/v3/rooms/{roomId}/send/m.room.message/{txnId}` returns `{"event_id": "$..."}` |
+| Show as online (optional) | `PUT /_matrix/client/v3/presence/{userId}/status` with `{"presence": "online"}` or `"offline"` |
 
 - Room IDs and event IDs must be percent-encoded in the path (`!`, `$`, `:`).
+- Presence set this way does not last, because the server expects a client
+  that syncs. Synapse 1.165 kept a user online for between 60 and 90 seconds
+  after one call, so the service repeats it every 30 seconds. CHECK other
+  homeservers.
 - A `429` carries `M_LIMIT_EXCEEDED` and `retry_after_ms`; wait and retry.
 - The server deduplicates a repeated `txnId` from the same client. CHECK how
   that is scoped for an appservice token with no device. Do not depend on it:

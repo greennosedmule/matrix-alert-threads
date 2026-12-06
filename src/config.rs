@@ -137,6 +137,11 @@ pub struct MatrixConfig {
     /// Set only when the token is an appservice `as_token`: the user to act
     /// as.
     pub user_id: Option<String>,
+    /// Show the bot as online while the service runs. Off by default: it
+    /// costs a request every half minute, and a homeserver with presence
+    /// turned off ignores it.
+    #[serde(default)]
+    pub presence: bool,
 }
 
 fn default_listen() -> SocketAddr {
@@ -293,6 +298,7 @@ mod tests {
         assert_eq!(c.listen.port(), 8080);
         assert_eq!(c.messages.root, MsgType::Text);
         assert!(c.matrix.user_id.is_none());
+        assert!(!c.matrix.presence);
     }
 
     #[test]

@@ -78,10 +78,20 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     // Every room is checked before the first alert, so a room the bot was
     // never invited to, or an encrypted one, stops the start instead of
     // losing an alert later.
+    let mut bot = None;
     for room in config.rooms() {
         let user = prepare(&matrix, room).await?;
         tracing::info!(%user, %room, "Matrix room ready");
+        bot = Some(user);
     }
+    let presence = match bot {
+        Some(user) if config.matrix.presence => {
+            tracing::info!(%user, "presence enabled");
+            let task = tokio::spawn(keep_online(matrix.clone(), user.clone()));
+            Some((matrix.clone(), user, task))
+        }
+        _ => None,
+    };
 
     let app = Arc::new(
         App::new(
@@ -116,7 +126,49 @@ async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     axum::serve(listener, webhook::router(app))
         .with_graceful_shutdown(shutdown())
         .await?;
+    if let Some((matrix, user, task)) = presence {
+        // Stop the heartbeat first, so it cannot say "online" after this.
+        task.abort();
+        let offline = matrix.set_presence(&user, false);
+        match tokio::time::timeout(PRESENCE_GOODBYE, offline).await {
+            Ok(Ok(())) => {}
+            // Not worth failing a shutdown over: the homeserver drops the
+            // bot to offline by itself a minute or two later.
+            Ok(Err(e)) => tracing::debug!(error = %e, "could not set presence to offline"),
+            Err(_) => tracing::debug!("setting presence to offline timed out"),
+        }
+    }
     Ok(())
+}
+
+/// A homeserver keeps a user who does not sync online for about a minute
+/// after being told (Synapse 1.165 held it between 60 and 90 seconds), so
+/// this must stay well under that.
+const PRESENCE_INTERVAL: Duration = Duration::from_secs(30);
+/// How long a shutdown waits to say "offline".
+const PRESENCE_GOODBYE: Duration = Duration::from_secs(3);
+
+/// Repeats "online" for as long as the process runs, so the room shows
+/// whether the bot is there. A failure only costs the green dot, so it is
+/// logged when it starts and when it ends, not on every beat.
+async fn keep_online(matrix: Matrix, user: String) {
+    let mut failing = false;
+    let mut tick = tokio::time::interval(PRESENCE_INTERVAL);
+    loop {
+        tick.tick().await;
+        match matrix.set_presence(&user, true).await {
+            Ok(()) if failing => {
+                failing = false;
+                tracing::info!("presence is being accepted again");
+            }
+            Ok(()) => {}
+            Err(e) if !failing => {
+                failing = true;
+                tracing::warn!(error = %e, "could not set presence; will keep trying");
+            }
+            Err(_) => {}
+        }
+    }
 }
 
 /// How often, and how far apart, the room check is retried when the

@@ -142,6 +142,21 @@ impl Matrix {
         Ok(user)
     }
 
+    /// Says whether `user` is online. A homeserver forgets "online" within
+    /// a minute or two unless it is said again, because it expects a client
+    /// that syncs; this service does not, so the caller repeats it.
+    pub async fn set_presence(&self, user: &str, online: bool) -> Result<(), MatrixError> {
+        let path = format!("presence/{}/status", encode(user));
+        let presence = if online { "online" } else { "offline" };
+        let body = serde_json::json!({ "presence": presence });
+        let (status, body) = self.request(Method::PUT, &path, Some(&body)).await?;
+        if status.is_success() {
+            Ok(())
+        } else {
+            Err(api_error(status, &body))
+        }
+    }
+
     /// Sends an `m.room.message` and returns its event ID. The homeserver
     /// treats a repeated `txn_id` as the same send.
     pub async fn send(
